@@ -7,6 +7,8 @@
  * 此文件是 libmedia 的一部分
  * This file is part of libmedia.
  *
+ * Modified for StellaPlay (https://github.com/lunosat/libmedia), 2026-12; see CHANGES-stellaplay.md
+ *
  * libmedia 是自由软件；您可以根据 GNU Lesser General Public License（GNU LGPL）3.1
  * 或任何其更新的版本条款重新分发或修改它
  * libmedia is free software; you can redistribute it and/or
@@ -43,6 +45,7 @@ import {
   type AVStreamGroupInterface,
   AVDisposition,
   type AVStreamInterface,
+  type AVStream,
   addAVPacketSideData,
   getAVPacketData,
   getAVPacketSideData,
@@ -76,7 +79,8 @@ import {
   logger,
   bigint,
   isWorker,
-  support
+  support,
+  getTimestamp
 } from '@libmedia/common'
 
 import {
@@ -118,6 +122,16 @@ import type { Data } from '@libmedia/common'
 
 export const STREAM_INDEX_ALL = -1
 const MAX_QUEUE_LENGTH_DEFAULT = 5000
+
+/**
+ * The longest a demux tick keeps reading (ms).
+ */
+const DEMUX_BURST_MS = 4
+
+/**
+ * Packets per second of AAC at 48 kHz: the queue lengths are counted in packets, tuned for about this rate.
+ */
+const AUDIO_REFERENCE_PACKET_RATE = 47
 
 export interface DemuxTaskOptions extends TaskOptions {
   format?: AVFormat
@@ -656,6 +670,42 @@ export default class DemuxPipeline extends Pipeline {
       ipcPort.streamIndex = streamIndex
       ipcPort.on(REQUEST, async (request: RpcMessage) => {
         switch (request.method) {
+          case 'pullBatch': {
+            // several packets in one message (for streams of very short packets); waits like pull when the
+            // queue is empty, and then answers with one packet
+            const cacheAVPackets = task.cacheAVPackets.get(ipcPort.streamIndex)
+            if (cacheAVPackets.length > 1) {
+              const count = Math.min(cacheAVPackets.length, Math.max(1, (request.params && request.params.max) || 1))
+              const avpackets = cacheAVPackets.splice(0, count)
+              if (task.stats !== nullptr) {
+                const type = task.formatContext.streams[avpackets[0].streamIndex].codecpar.codecType
+                if (type === AVMediaType.AVMEDIA_TYPE_AUDIO) {
+                  task.stats.audioPacketQueueLength -= count
+                }
+                else if (type === AVMediaType.AVMEDIA_TYPE_VIDEO) {
+                  task.stats.videoPacketQueueLength -= count
+                }
+              }
+              if (isWorker() && !cheapConfig.USE_THREADS) {
+                const transfer: ArrayBuffer[] = []
+                const list = avpackets.map((avpacket) => {
+                  const data = serializeAVPacket(avpacket)
+                  transfer.push(data.data.buffer as ArrayBuffer)
+                  data.sideData.forEach((side) => {
+                    transfer.push(side.data.buffer as ArrayBuffer)
+                  })
+                  task.avpacketPool.release(avpacket)
+                  return data
+                })
+                ipcPort.reply(request, list, null, transfer)
+              }
+              else {
+                ipcPort.reply(request, avpackets)
+              }
+              break
+            }
+            // fall through: as pull
+          }
           case 'pull': {
             const cacheAVPackets = task.cacheAVPackets.get(ipcPort.streamIndex)
             if (cacheAVPackets.length) {
@@ -768,6 +818,24 @@ export default class DemuxPipeline extends Pipeline {
     else {
       logger.fatal('task not found')
     }
+  }
+
+  /**
+   * The queue length is counted in packets: for audio in short packets (TrueHD and MLP: 40 samples, ~1100
+   * packets/s) it is scaled to hold as much time as minQueueLength AAC packets.
+   */
+  private getMinQueueLength(task: SelfTask, stream: AVStream | undefined, minQueueLength: int32) {
+    if (stream
+      && stream.codecpar.codecType === AVMediaType.AVMEDIA_TYPE_AUDIO
+      && task.stats !== nullptr
+      && task.stats.audioEncodeFramerate > AUDIO_REFERENCE_PACKET_RATE * 2
+    ) {
+      return Math.min(
+        Math.ceil(minQueueLength * task.stats.audioEncodeFramerate / AUDIO_REFERENCE_PACKET_RATE),
+        MAX_QUEUE_LENGTH_DEFAULT >> 1
+      )
+    }
+    return minQueueLength
   }
 
   private async doDemux(task: SelfTask, minQueueLength: int32) {
@@ -966,37 +1034,48 @@ export default class DemuxPipeline extends Pipeline {
       if (task.loop) {
         task.loop.destroy()
       }
-      task.loop = new LoopTask(async () => {
-        if (!isLive) {
-          let canDo = false
-          let isMaxQueue = false
-          task.cacheAVPackets.forEach((list, streamIndex) => {
-            const stream = task.formatContext.streams.find((stream) => {
-              return stream.index === streamIndex
-            })
-            if (list.length < minQueueLength
-              && (stream.codecpar.codecType !== AVMediaType.AVMEDIA_TYPE_SUBTITLE
-                && !(stream.disposition & AVDisposition.ATTACHED_PIC)
-                || task.cacheAVPackets.size === 1
-              )
-            ) {
-              canDo = true
-            }
-            if (list.length > Math.max(minQueueLength * 2, MAX_QUEUE_LENGTH_DEFAULT)) {
-              isMaxQueue = true
-            }
+      const needsPackets = () => {
+        let canDo = false
+        let isMaxQueue = false
+        task.cacheAVPackets.forEach((list, streamIndex) => {
+          const stream = task.formatContext.streams.find((stream) => {
+            return stream.index === streamIndex
           })
+          const min = this.getMinQueueLength(task, stream, minQueueLength)
+          if (list.length < min
+            && (stream.codecpar.codecType !== AVMediaType.AVMEDIA_TYPE_SUBTITLE
+              && !(stream.disposition & AVDisposition.ATTACHED_PIC)
+              || task.cacheAVPackets.size === 1
+            )
+          ) {
+            canDo = true
+          }
+          if (list.length > Math.max(min * 2, MAX_QUEUE_LENGTH_DEFAULT)) {
+            isMaxQueue = true
+          }
+        })
+        return canDo && !isMaxQueue
+      }
 
-          if (!canDo || isMaxQueue) {
-            task.loop.emptyTask()
+      task.loop = new LoopTask(async () => {
+        if (!isLive && !needsPackets()) {
+          task.loop.emptyTask()
+          return
+        }
+        // One packet per tick is too slow for streams of short packets (TrueHD: ~1100 packets/s) once the
+        // loop interval has grown: read on while a queue is short, for a few milliseconds.
+        const deadline = getTimestamp() + DEMUX_BURST_MS
+        while (true) {
+          const ret = await this.doDemux(task, minQueueLength)
+          if (ret) {
+            task.demuxEnded = true
+            logger.info(`demuxer ended, taskId: ${task.taskId}`)
+            task.loop.stop()
             return
           }
-        }
-        const ret = await this.doDemux(task, minQueueLength)
-        if (ret) {
-          task.demuxEnded = true
-          logger.info(`demuxer ended, taskId: ${task.taskId}`)
-          task.loop.stop()
+          if (isLive || getTimestamp() >= deadline || !task.loop.isStarted() || !needsPackets()) {
+            return
+          }
         }
       }, 0, 0, true, false)
 

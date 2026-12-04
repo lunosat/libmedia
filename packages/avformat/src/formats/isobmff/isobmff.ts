@@ -6,6 +6,8 @@
  *
  * 此文件是 libmedia 的一部分
  * This file is part of libmedia.
+ *
+ * Modified for StellaPlay (https://github.com/lunosat/libmedia), 2026-12; see CHANGES-stellaplay.md
  * 
  * libmedia 是自由软件；您可以根据 GNU Lesser General Public License（GNU LGPL）3.1
  * 或任何其更新的版本条款重新分发或修改它
@@ -81,6 +83,10 @@ export const tag2CodecId = {
   [mktag('SPXN')]: AVCodecID.AV_CODEC_ID_SPEEX,
   [mktag('ac-3')]: AVCodecID.AV_CODEC_ID_AC3,
   [mktag('sac3')]: AVCodecID.AV_CODEC_ID_AC3,
+  [mktag('alac')]: AVCodecID.AV_CODEC_ID_ALAC,
+  [mktag('samr')]: AVCodecID.AV_CODEC_ID_AMR_NB,
+  [mktag('sawb')]: AVCodecID.AV_CODEC_ID_AMR_WB,
+  [mktag('mlpa')]: AVCodecID.AV_CODEC_ID_TRUEHD,
 
   [mktag[BoxType.MP4V]]: AVCodecID.AV_CODEC_ID_MPEG4,
   [mktag('av01')]: AVCodecID.AV_CODEC_ID_AV1,

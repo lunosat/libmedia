@@ -42,6 +42,17 @@ GPL-3.0-or-later; their source (FFmpeg from [zhaohappy/FFmpeg](https://github.co
   player seconds late (when the next one was read) and the last one never did. A DVD SPU starts with its size,
   so it now goes out as soon as it is whole.
 
+- **More audio decoders**: MP1/MP2, TrueHD/MLP, ALAC and AMR-NB/WB are built (`mp2.wasm`, `truehd.wasm`,
+  `alac.wasm`, `amr.wasm`) and accepted by the player (`AVPlayerSupportedCodecs`). MP4/3GP map `alac`, `samr`,
+  `sawb` and `mlpa`; the ALAC box goes to the decoder as its extradata.
+- **TrueHD in real time.** TrueHD and MLP come in 40-sample access units (~1100 packets/s), and three places
+  assumed packets of ~20 ms: the demuxer queue was 20 packets (18 ms of TrueHD) and it read one packet per loop
+  tick, the decoder asked the demuxer for one packet per message, and the renderer got one 40-sample frame per
+  message. The audio queue now holds as much time as 20 AAC packets, a demux tick reads on for up to 4 ms while
+  a queue is short, the decoder pulls TrueHD/MLP packets 64 at a time (`pullBatch`), and frames under 256
+  samples are merged up to 1024 before the renderer. TrueHD went from 0.84x with 135 clicks in 15 s to 1.00x
+  with none.
+
 ### Subtitles
 
 - **Bitmap subtitles: PGS and VobSub** (`PgsDecoder`, `VobSubDecoder`, `AVSubtitleType.SUBTITLE_BITMAP`).

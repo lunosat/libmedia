@@ -6,6 +6,8 @@
  *
  * 此文件是 libmedia 的一部分
  * This file is part of libmedia.
+ *
+ * Modified for StellaPlay (https://github.com/lunosat/libmedia), 2026-12; see CHANGES-stellaplay.md
  * 
  * libmedia 是自由软件；您可以根据 GNU Lesser General Public License（GNU LGPL）3.1
  * 或任何其更新的版本条款重新分发或修改它
@@ -45,10 +47,15 @@ import {
   type AVPacketPool,
   type AVPacketRef,
   AVPacketPoolImpl,
-  AVFramePoolImpl
+  AVFramePoolImpl,
+  AVCodecID,
+  copyAVFrameProps,
+  getAudioBuffer,
+  sample
 } from '@libmedia/avutil'
 
 import {
+  memcpy,
   isPointer,
   type WebAssemblyResource,
   type Mutex,
@@ -70,6 +77,17 @@ import {
   WebAudioDecoder,
   WasmAudioDecoder
 } from '@libmedia/avcodec'
+
+/**
+ * Frames shorter than this are merged (TrueHD and MLP decode 40 samples per access unit, about 1100 frames/s
+ * at 44.1 kHz). The renderer pulls one frame per request and the decoder one packet per frame, each a message
+ * round trip between workers: in series, ~64 of them per 58 ms output buffer, which played TrueHD at ~0.84x.
+ */
+const SHORT_FRAME_SAMPLES = 256
+/**
+ * Short frames are merged up to at least this many samples.
+ */
+const MERGED_FRAME_SAMPLES = 1024
 
 import type { TaskOptions } from './Pipeline'
 import Pipeline from './Pipeline'
@@ -99,7 +117,22 @@ type SelfTask = Omit<AudioDecodeTaskOptions, 'resource'> & {
 
   pending?: Promise<void>
   pendingResolve?: () => void
+
+  /**
+   * packets pulled in a batch and not decoded yet
+   */
+  packetQueue: pointer<AVPacketRef>[]
+  /**
+   * pull packets in batches: codecs of very short packets (TrueHD, MLP), where one message round trip to the
+   * demuxer per packet cannot keep up
+   */
+  batchPull: boolean
 }
+
+/**
+ * Packets per batch pull (about 58 ms of TrueHD).
+ */
+const BATCH_PULL_PACKETS = 64
 
 export default class AudioDecodePipeline extends Pipeline {
 
@@ -143,6 +176,35 @@ export default class AudioDecodePipeline extends Pipeline {
   }
 
   private async pullAVPacketInternal(task: SelfTask, leftIPCPort: IPCPort) {
+    if (task.packetQueue.length) {
+      return task.packetQueue.shift()
+    }
+    if (task.batchPull) {
+      const result = await leftIPCPort.request<pointer<AVPacketRef> | AVPacketSerialize | (pointer<AVPacketRef> | AVPacketSerialize)[]>(
+        'pullBatch',
+        { max: BATCH_PULL_PACKETS }
+      )
+      if (is.array(result)) {
+        for (let i = 0; i < result.length; i++) {
+          const item = result[i]
+          if (is.number(item) || isPointer(item)) {
+            task.packetQueue.push(item as pointer<AVPacketRef>)
+          }
+          else {
+            const avpacket = task.avpacketPool.alloc()
+            unserializeAVPacket(item as AVPacketSerialize, avpacket)
+            task.packetQueue.push(avpacket)
+          }
+        }
+        return task.packetQueue.shift()
+      }
+      if (is.number(result) || isPointer(result)) {
+        return result as pointer<AVPacketRef>
+      }
+      const avpacket = task.avpacketPool.alloc()
+      unserializeAVPacket(result as AVPacketSerialize, avpacket)
+      return avpacket
+    }
     const result = await leftIPCPort.request<pointer<AVPacketRef> | AVPacketSerialize>('pull')
     if (is.number(result) || isPointer(result)) {
       return result as pointer<AVPacketRef>
@@ -152,6 +214,112 @@ export default class AudioDecodePipeline extends Pipeline {
       unserializeAVPacket(result, avpacket)
       return avpacket
     }
+  }
+
+  /**
+   * The next decoded frame: from the cache, or decoding packets until one comes out. Otherwise IOError.END or
+   * the error from the demuxer.
+   */
+  private async receiveFrame(task: SelfTask, leftIPCPort: IPCPort): Promise<pointer<AVFrameRef> | int32> {
+    const frameCaches = task.frameCaches
+    if (frameCaches.length) {
+      return frameCaches.shift()
+    }
+    while (!task.inputEnd) {
+      if (frameCaches.length) {
+        return frameCaches.shift()
+      }
+      if (task.pending) {
+        await task.pending
+      }
+      task.lastDecodeTimestamp = getTimestamp()
+      const avpacket = await this.pullAVPacketInternal(task, leftIPCPort)
+      if (avpacket === IOError.END) {
+        await task.decoder.flush()
+        task.inputEnd = true
+        if (frameCaches.length) {
+          return frameCaches.shift()
+        }
+        logger.info(`audio decoder ended, taskId: ${task.taskId}`)
+        return IOError.END
+      }
+      else if (avpacket > 0) {
+        const ret = task.decoder.decode(avpacket)
+        task.avpacketPool.release(avpacket)
+        if (ret < 0) {
+          task.stats.audioDecodeErrorPacketCount++
+          logger.error(`audio decode error, taskId: ${task.taskId}, ret: ${ret}`)
+        }
+      }
+      else {
+        logger.error(`audio decode pull avpacket error, taskId: ${task.taskId}, ret: ${avpacket}`)
+        return reinterpret_cast<int32>(avpacket)
+      }
+    }
+    return frameCaches.length ? frameCaches.shift() : IOError.END
+  }
+
+  private async mergeShortFrames(task: SelfTask, leftIPCPort: IPCPort, first: pointer<AVFrameRef>) {
+    const frames: pointer<AVFrameRef>[] = [first]
+    let nbSamples = first.nbSamples
+    while (nbSamples < MERGED_FRAME_SAMPLES && (task.frameCaches.length || !task.inputEnd)) {
+      const next = await this.receiveFrame(task, leftIPCPort)
+      if (next <= 0) {
+        break
+      }
+      const frame = next as pointer<AVFrameRef>
+      if (frame.format !== first.format
+        || frame.sampleRate !== first.sampleRate
+        || frame.chLayout.nbChannels !== first.chLayout.nbChannels
+        || frame.nbSamples >= SHORT_FRAME_SAMPLES
+      ) {
+        // a change of format goes out on its own, in the next pull
+        task.frameCaches.unshift(frame)
+        break
+      }
+      frames.push(frame)
+      nbSamples += frame.nbSamples
+    }
+    if (frames.length === 1) {
+      return first
+    }
+
+    const merged = task.avframePool.alloc()
+    copyAVFrameProps(merged, first)
+    merged.format = first.format
+    merged.chLayout = first.chLayout
+    merged.nbSamples = nbSamples
+    let duration = 0n
+    for (let i = 0; i < frames.length; i++) {
+      duration += frames[i].duration
+    }
+    merged.duration = duration
+    if (getAudioBuffer(merged) < 0) {
+      task.avframePool.release(merged)
+      // keep them as they were
+      for (let i = frames.length - 1; i > 0; i--) {
+        task.frameCaches.unshift(frames[i])
+      }
+      return first
+    }
+    const planar = sample.sampleFormatIsPlanar(first.format)
+    const channels = first.chLayout.nbChannels
+    const unit = planar ? sample.getBytesPerSample(first.format) : sample.getBytesPerSample(first.format) * channels
+    const planes = planar ? channels : 1
+    let offset = 0
+    for (let i = 0; i < frames.length; i++) {
+      const frame = frames[i]
+      for (let p = 0; p < planes; p++) {
+        memcpy(
+          reinterpret_cast<pointer<uint8>>(merged.extendedData[p] + offset * unit),
+          frame.extendedData[p],
+          reinterpret_cast<size>(frame.nbSamples * unit)
+        )
+      }
+      offset += frame.nbSamples
+      task.avframePool.release(frame)
+    }
+    return merged
   }
 
   private async createTask(options: AudioDecodeTaskOptions): Promise<number> {
@@ -169,6 +337,8 @@ export default class AudioDecodePipeline extends Pipeline {
       ...options,
       resource: await compileResource(options.resource),
       frameCaches,
+      packetQueue: [],
+      batchPull: false,
       inputEnd: false,
       decoder: null,
       parameters: nullptr,
@@ -190,61 +360,13 @@ export default class AudioDecodePipeline extends Pipeline {
     rightIPCPort.on(REQUEST, async (request: RpcMessage) => {
       switch (request.method) {
         case 'pull': {
-          if (frameCaches.length) {
-            const frame = frameCaches.shift()
+          const frame = await this.receiveFrame(task, leftIPCPort)
+          if (frame > 0 && (frame as pointer<AVFrameRef>).nbSamples < SHORT_FRAME_SAMPLES) {
+            rightIPCPort.reply(request, await this.mergeShortFrames(task, leftIPCPort, frame as pointer<AVFrameRef>))
+          }
+          else {
             rightIPCPort.reply(request, frame)
-            break
           }
-          else if (!task.inputEnd) {
-            while (true) {
-              if (frameCaches.length) {
-                const frame = frameCaches.shift()
-                rightIPCPort.reply(request, frame)
-                break
-              }
-
-              if (task.pending) {
-                await task.pending
-              }
-
-              task.lastDecodeTimestamp = getTimestamp()
-              const avpacket = await this.pullAVPacketInternal(task, leftIPCPort)
-
-              if (avpacket === IOError.END) {
-                await task.decoder.flush()
-                task.inputEnd = true
-                if (frameCaches.length) {
-                  const frame = frameCaches.shift()
-                  rightIPCPort.reply(request, frame)
-                  break
-                }
-                else {
-                  logger.info(`audio decoder ended, taskId: ${task.taskId}`)
-                  rightIPCPort.reply(request, IOError.END)
-                  break
-                }
-              }
-              else if (avpacket > 0) {
-
-                const ret = task.decoder.decode(avpacket)
-
-                task.avpacketPool.release(avpacket)
-
-                if (ret < 0) {
-                  task.stats.audioDecodeErrorPacketCount++
-                  logger.error(`audio decode error, taskId: ${options.taskId}, ret: ${ret}`)
-                }
-                continue
-              }
-              else {
-                logger.error(`audio decode pull avpacket error, taskId: ${options.taskId}, ret: ${avpacket}`)
-                rightIPCPort.reply(request, avpacket)
-                break
-              }
-            }
-            break
-          }
-          rightIPCPort.reply(request, IOError.END)
           break
         }
       }
@@ -268,6 +390,7 @@ export default class AudioDecodePipeline extends Pipeline {
         freeCodecParameters(task.parameters)
       }
       task.parameters = codecpar
+      task.batchPull = codecpar.codecId === AVCodecID.AV_CODEC_ID_TRUEHD || codecpar.codecId === AVCodecID.AV_CODEC_ID_MLP
       return new Promise<number>(async (resolve, reject) => {
         const ret = await task.decoder.open(codecpar, task.wasmDecoderOptions)
         if (ret) {
@@ -315,6 +438,7 @@ export default class AudioDecodePipeline extends Pipeline {
         freeCodecParameters(task.parameters)
       }
       task.parameters = codecpar
+      task.batchPull = codecpar.codecId === AVCodecID.AV_CODEC_ID_TRUEHD || codecpar.codecId === AVCodecID.AV_CODEC_ID_MLP
       let decoder: WasmAudioDecoder | WebAudioDecoder
       if (resource) {
         resource = await compileResource(resource)
@@ -357,6 +481,10 @@ export default class AudioDecodePipeline extends Pipeline {
         task.avframePool.release(frame)
       })
       task.frameCaches.length = 0
+      array.each(task.packetQueue, (avpacket) => {
+        task.avpacketPool.release(avpacket)
+      })
+      task.packetQueue.length = 0
       task.inputEnd = false
       task.lastDecodeTimestamp = getTimestamp()
 
@@ -379,6 +507,9 @@ export default class AudioDecodePipeline extends Pipeline {
       task.decoder.close()
       task.frameCaches.forEach((frame) => {
         task.avframePool.release(frame)
+      })
+      task.packetQueue.forEach((avpacket) => {
+        task.avpacketPool.release(avpacket)
       })
       if (task.parameters) {
         freeCodecParameters(task.parameters)

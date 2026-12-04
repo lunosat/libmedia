@@ -6,6 +6,8 @@
  *
  * 此文件是 libmedia 的一部分
  * This file is part of libmedia.
+ *
+ * Modified for StellaPlay (https://github.com/lunosat/libmedia), 2026-12; see CHANGES-stellaplay.md
  * 
  * libmedia 是自由软件；您可以根据 GNU Lesser General Public License（GNU LGPL）3.1
  * 或任何其更新的版本条款重新分发或修改它
@@ -30,7 +32,8 @@ import { tag2CodecId } from '../isobmff'
 
 import { logger } from '@libmedia/common'
 import { type IOReader } from '@libmedia/common/io'
-import { AVMediaType, AVCodecID, type AVStream, AVStreamMetadataKey } from '@libmedia/avutil'
+import { AVMediaType, AVCodecID, type AVStream, AVStreamMetadataKey, avMalloc, avFree } from '@libmedia/avutil'
+import { memcpyFromUint8Array } from '@libmedia/cheap'
 
 import avcc from './avcc'
 import hvcc from './hvcc'
@@ -376,6 +379,21 @@ export default async function read(ioReader: IOReader, stream: AVStream, atom: A
             },
             isobmffContext
           )
+        }
+        else if (type === mktag('alac') && stream.codecpar.codecId === AVCodecID.AV_CODEC_ID_ALAC && size >= 12 && size <= 256) {
+          // FFmpeg's ALAC decoder takes the whole box (size, tag, version and flags, then the 24-byte config)
+          const body = await ioReader.readBuffer(size - 8)
+          const box = new Uint8Array(size)
+          new DataView(box.buffer).setUint32(0, size)
+          box.set([0x61, 0x6c, 0x61, 0x63], 4)
+          box.set(body, 8)
+          const data: pointer<uint8> = avMalloc(size)
+          memcpyFromUint8Array(data, size, box)
+          if (stream.codecpar.extradata) {
+            avFree(stream.codecpar.extradata)
+          }
+          stream.codecpar.extradata = data
+          stream.codecpar.extradataSize = size
         }
         else if (type === mktag(BoxType.PCMC)) {
           await pcmc(
