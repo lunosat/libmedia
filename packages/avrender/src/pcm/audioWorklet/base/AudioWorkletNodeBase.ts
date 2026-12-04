@@ -6,6 +6,8 @@
  *
  * 此文件是 libmedia 的一部分
  * This file is part of libmedia.
+ *
+ * Modified for StellaPlay (https://github.com/lunosat/libmedia), 2026-12; see CHANGES-stellaplay.md
  * 
  * libmedia 是自由软件；您可以根据 GNU Lesser General Public License（GNU LGPL）3.1
  * 或任何其更新的版本条款重新分发或修改它
@@ -38,6 +40,11 @@ export interface AudioWorkletNodeObserver {
   onEnded: () => void
   onFirstRendered: () => void
   onStutter: () => void
+  /**
+   * The buffer that started at media time `pts` (ms) has `offset` samples out at context time `time` (s);
+   * it holds `length` samples
+   */
+  onClock?: (pts: number, time: number, offset: number, length: number) => void
 }
 
 export default class AudioWorkletNodeBase {
@@ -63,6 +70,11 @@ export default class AudioWorkletNodeBase {
           break
         case 'stutter':
           this.observer.onStutter()
+          break
+        case 'clock':
+          if (this.observer.onClock) {
+            this.observer.onClock(request.params.pts, request.params.time, request.params.offset, request.params.length)
+          }
           break
       }
     })

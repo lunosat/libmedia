@@ -6,6 +6,8 @@
  *
  * 此文件是 libmedia 的一部分
  * This file is part of libmedia.
+ *
+ * Modified for StellaPlay (https://github.com/lunosat/libmedia), 2026-12; see CHANGES-stellaplay.md
  * 
  * libmedia 是自由软件；您可以根据 GNU Lesser General Public License（GNU LGPL）3.1
  * 或任何其更新的版本条款重新分发或修改它
@@ -22,6 +24,7 @@
  * Lesser General Public License for more details.
  *
  */
+
 import type { AudioWorkletNodeObserver } from './audioWorklet/base/AudioWorkletNodeBase'
 
 import {
@@ -47,8 +50,30 @@ import { avFree, avFreep, avMallocz, AVPCMBuffer } from '@libmedia/avutil'
 
 const BUFFER_LENGTH = (os.windows || os.mac || os.linux) ? 20 : 30
 
+/**
+ * How much audio (s) is kept scheduled ahead of the context clock. The next buffer used to be scheduled only from
+ * the onended of the previous one: with the main thread a little late every time, the start time fell behind
+ * the context clock and playback ran slower than real time (about 0.85x in Firefox).
+ */
+const LOOKAHEAD = 0.2
+/**
+ * A buffer scheduled closer than this to the context clock would start late: the schedule restarts from here.
+ */
+const START_MARGIN = 0.02
+
 export interface AudioSourceBufferNodeOptions extends AudioWorkletNodeOptions {
   isMainWorker?: boolean
+}
+
+interface Scheduled {
+  node: AudioBufferSourceNode
+  buffer: AudioBuffer
+  start: number
+  /**
+   * seconds of the buffer already played (set on pause)
+   */
+  offset: number
+  pts: number
 }
 
 export default class AudioSourceBufferNode {
@@ -60,11 +85,13 @@ export default class AudioSourceBufferNode {
   private pullIPC: IPCPort
 
   private buffer: pointer<AVPCMBuffer>
+  private bufferPts: number
   private channels: int32
 
   private ended: boolean
   private float32: Float32Array
   private buffered: boolean
+  private pulling: boolean
 
   private pause: boolean
 
@@ -72,7 +99,7 @@ export default class AudioSourceBufferNode {
 
   private dest: AudioNode
 
-  private queue: AudioBufferSourceNode[]
+  private queue: Scheduled[]
 
   private firstRendered: boolean
 
@@ -82,6 +109,7 @@ export default class AudioSourceBufferNode {
     this.context = context
     this.observer = observer
     this.options = options
+    this.queue = []
   }
 
   public async request(method: string, params?: Data, transfer?: any[]) {
@@ -90,85 +118,24 @@ export default class AudioSourceBufferNode {
         break
       }
       case 'start': {
-
         const { port, channels } = params
-
         this.channels = channels
         this.pullIPC = new IPCPort(port)
-
-        this.buffer = this.allocBuffer()
         this.float32 = new Float32Array(getHeapU8().buffer)
-        this.queue = []
-        this.startTime = 0
-        this.ended = false
-        this.pause = false
-        this.firstRendered = false
-        this.buffered = true
-        this.lastStutterTimestamp = getTimestamp()
-
-        let ret = await this.pullInterval()
-        if (ret < 0) {
-          this.ended = true
-          this.buffered = false
-          this.freeBuffer(this.buffer)
-          logger.info('audio source ended')
-          this.observer.onEnded()
-          return
-        }
-        else {
-          this.buffering()
-          ret = await this.pullInterval()
-          if (ret < 0) {
-            this.ended = true
-            this.buffered = false
-          }
-        }
-
-        this.process()
-
+        await this.begin()
         break
       }
 
       case 'restart': {
-
         if (!this.ended) {
           return
         }
-
-        this.buffer = this.allocBuffer()
-        this.queue = []
-        this.startTime = 0
-        this.ended = false
-        this.pause = false
-        this.firstRendered = false
-
-        this.buffered = true
-        this.lastStutterTimestamp = getTimestamp()
-
-        let ret = await this.pullInterval()
-        if (ret < 0) {
-          this.ended = true
-          this.buffered = false
-          this.freeBuffer(this.buffer)
-          logger.info('audio source ended')
-          this.observer.onEnded()
-          return
-        }
-        else {
-          this.buffering()
-          ret = await this.pullInterval()
-          if (ret < 0) {
-            this.ended = true
-            this.buffered = false
-          }
-        }
-
-        this.process()
-
+        await this.begin()
         break
       }
 
       case 'stop': {
+        this.dropQueue()
         this.freeBuffer(this.buffer)
         this.buffer = null
         this.ended = true
@@ -177,26 +144,48 @@ export default class AudioSourceBufferNode {
       }
 
       case 'clear': {
-        this.queue.forEach((buffer) => {
-          buffer.disconnect()
-        })
-        this.queue.length = 0
+        this.dropQueue()
+        this.startTime = 0
         break
       }
 
       case 'pause': {
         this.pause = true
+        this.holdQueue()
         break
       }
 
       case 'unpause': {
         this.pause = false
-        if (!this.queue.length) {
-          this.process()
-        }
+        this.resumeQueue()
+        this.process()
         break
       }
     }
+  }
+
+  private async begin() {
+    this.buffer = this.allocBuffer()
+    this.dropQueue()
+    this.startTime = 0
+    this.ended = false
+    this.pause = false
+    this.firstRendered = false
+    this.buffered = false
+    this.pulling = false
+    this.lastStutterTimestamp = getTimestamp()
+
+    const ret = await this.pullInterval()
+    if (ret < 0) {
+      this.ended = true
+      this.freeBuffer(this.buffer)
+      this.buffer = null
+      logger.info('audio source ended')
+      this.observer.onEnded()
+      return
+    }
+    this.buffered = true
+    this.process()
   }
 
   private allocBuffer() {
@@ -219,23 +208,43 @@ export default class AudioSourceBufferNode {
     avFree(buffer)
   }
 
+  /**
+   * Samples scheduled but not played yet: the renderer uses it for the audio clock it gives the video.
+   */
+  private queuedSamples() {
+    const ahead = this.startTime - this.context.currentTime
+    return ahead > 0 ? Math.round(ahead * this.context.sampleRate) : 0
+  }
+
   private async pullInterval() {
     let ret = 0
+    this.bufferPts = NaN
     if (this.options.isMainWorker) {
-      const buffer: ArrayBuffer | number = await this.pullIPC.request('pullBuffer', {
-        nbSamples: BUFFER_LENGTH * 128
+      const result: ArrayBuffer | number | { pcm: ArrayBuffer, pts: number } = await this.pullIPC.request('pullBuffer', {
+        nbSamples: BUFFER_LENGTH * 128,
+        withPts: true,
+        queued: this.queuedSamples()
       })
-      if (is.arrayBuffer(buffer)) {
-        ret = 0
-        memcpyFromUint8Array(this.buffer.data[0], buffer.byteLength, new Uint8Array(buffer))
+      if (is.number(result)) {
+        ret = result
       }
       else {
-        ret = buffer
+        let buffer: ArrayBuffer
+        if (is.arrayBuffer(result)) {
+          buffer = result
+        }
+        else {
+          buffer = result.pcm
+          this.bufferPts = result.pts
+        }
+        ret = 0
+        memcpyFromUint8Array(this.buffer.data[0], buffer.byteLength, new Uint8Array(buffer))
       }
     }
     else {
       ret = await this.pullIPC.request<number>('pull', {
-        buffer: this.buffer
+        buffer: this.buffer,
+        queued: this.queuedSamples()
       })
     }
     return ret
@@ -243,16 +252,62 @@ export default class AudioSourceBufferNode {
 
   private async pull() {
     this.buffered = false
+    this.pulling = true
     const ret = await this.pullInterval()
+    this.pulling = false
+    if (!this.buffer) {
+      // stopped meanwhile
+      return
+    }
     if (ret < 0) {
       this.ended = true
+      if (!this.queue.length) {
+        this.onAllEnded()
+      }
     }
     else {
       this.buffered = true
-      if (!this.queue.length) {
-        this.process()
-      }
+      this.process()
     }
+  }
+
+  private onAllEnded() {
+    this.freeBuffer(this.buffer)
+    this.buffer = null
+    logger.info('audio source ended')
+    this.observer.onEnded()
+  }
+
+  private schedule(item: Scheduled, when: number) {
+    const node = this.context.createBufferSource()
+    node.buffer = item.buffer
+    node.onended = () => {
+      const index = this.queue.indexOf(item)
+      if (index < 0 || item.node !== node) {
+        // stopped by pause or clear
+        return
+      }
+      this.queue.splice(index, 1)
+      if (this.ended && !this.queue.length) {
+        this.onAllEnded()
+        return
+      }
+      if (!this.firstRendered) {
+        this.firstRendered = true
+        this.observer.onFirstRendered()
+      }
+      this.process()
+    }
+    if (this.dest) {
+      node.connect(this.dest)
+    }
+    item.node = node
+    item.start = when
+    node.start(when, item.offset)
+    if (this.observer.onClock && item.pts === item.pts) {
+      this.observer.onClock(item.pts, when, Math.round(item.offset * this.context.sampleRate), item.buffer.length)
+    }
+    return when + item.buffer.duration - item.offset
   }
 
   private buffering() {
@@ -279,58 +334,99 @@ export default class AudioSourceBufferNode {
       }
     }
 
-    const bufferSource = this.context.createBufferSource()
-    bufferSource.buffer = audioBuffer
-
-    bufferSource.onended = () => {
-      this.queue.shift()
-      if (this.ended && !this.queue.length) {
-        this.freeBuffer(this.buffer)
-        logger.info('audio source ended')
-        this.observer.onEnded()
-        return
+    const now = this.context.currentTime
+    if (this.startTime < now + START_MARGIN) {
+      if (this.firstRendered && getTimestamp() - this.lastStutterTimestamp > 1000) {
+        this.observer.onStutter()
+        this.lastStutterTimestamp = getTimestamp()
       }
-      this.process()
+      this.startTime = now + START_MARGIN
+    }
 
-      if (!this.queue.length) {
-        if (getTimestamp() - this.lastStutterTimestamp > 1000) {
-          this.observer.onStutter()
-          this.lastStutterTimestamp = getTimestamp()
+    const item: Scheduled = { node: null, buffer: audioBuffer, start: 0, offset: 0, pts: this.bufferPts }
+    this.queue.push(item)
+    this.startTime = this.schedule(item, this.startTime)
+  }
+
+  /**
+   * Pause: stops what is scheduled but keeps it, so unpause plays on from the same sample.
+   */
+  private holdQueue() {
+    const now = this.context.currentTime
+    const kept: Scheduled[] = []
+    for (let i = 0; i < this.queue.length; i++) {
+      const item = this.queue[i]
+      // a buffer not started yet keeps the offset it had
+      const played = item.offset + Math.max(0, now - item.start)
+      const node = item.node
+      item.node = null
+      node.onended = null
+      try {
+        node.stop()
+      }
+      catch (error) {}
+      node.disconnect()
+      if (played < item.buffer.duration) {
+        item.offset = played
+        kept.push(item)
+      }
+    }
+    this.queue = kept
+    this.startTime = 0
+  }
+
+  private resumeQueue() {
+    if (!this.queue.length) {
+      return
+    }
+    // each kept buffer plays on from its offset (schedule() passes it to start())
+    let when = this.context.currentTime + START_MARGIN
+    for (let i = 0; i < this.queue.length; i++) {
+      when = this.schedule(this.queue[i], when)
+    }
+    this.startTime = when
+  }
+
+  private dropQueue() {
+    for (let i = 0; i < this.queue.length; i++) {
+      const node = this.queue[i].node
+      if (node) {
+        node.onended = null
+        try {
+          node.stop()
         }
-      }
-
-      if (!this.firstRendered) {
-        this.firstRendered = true
-        this.observer.onFirstRendered()
+        catch (error) {}
+        node.disconnect()
       }
     }
-
-    if (this.startTime === 0) {
-      this.startTime = this.context.currentTime
-    }
-    bufferSource.start(this.startTime)
-
-    if (this.dest) {
-      bufferSource.connect(this.dest)
-    }
-    this.startTime += bufferSource.buffer.duration
-    this.queue.push(bufferSource)
+    this.queue = []
   }
 
   public connect(dest: AudioNode) {
     this.dest = dest
+    for (let i = 0; i < this.queue.length; i++) {
+      if (this.queue[i].node) {
+        this.queue[i].node.connect(dest)
+      }
+    }
   }
 
   public disconnect() {
     for (let i = 0; i < this.queue.length; i++) {
-      this.queue[i].disconnect()
+      if (this.queue[i].node) {
+        this.queue[i].node.disconnect()
+      }
     }
     this.dest = null
-    this.queue.length = 0
   }
 
   private process() {
-    if (this.buffer && !this.pause && this.buffered) {
+    while (this.buffer
+      && !this.pause
+      && this.buffered
+      && !this.pulling
+      && this.startTime - this.context.currentTime < LOOKAHEAD
+    ) {
       this.buffering()
       this.pull()
     }

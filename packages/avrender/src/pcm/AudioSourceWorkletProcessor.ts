@@ -6,6 +6,8 @@
  *
  * 此文件是 libmedia 的一部分
  * This file is part of libmedia.
+ *
+ * Modified for StellaPlay (https://github.com/lunosat/libmedia), 2026-12; see CHANGES-stellaplay.md
  * 
  * libmedia 是自由软件；您可以根据 GNU Lesser General Public License（GNU LGPL）3.1
  * 或任何其更新的版本条款重新分发或修改它
@@ -50,6 +52,11 @@ export default class AudioSourceWorkletProcessor extends AudioWorkletProcessorBa
   private channels: int32
 
   private backBufferOffset: int32
+  /**
+   * Media time (ms) of the first sample of each buffer, NaN when unknown
+   */
+  private frontPts: number
+  private backPts: number
   private ended: boolean
 
   private frontBuffered: boolean
@@ -90,14 +97,14 @@ export default class AudioSourceWorkletProcessor extends AudioWorkletProcessorBa
           const backBuffer = []
           const frontBuffer = []
 
-          await this.pull(backBuffer)
+          this.backPts = await this.pull(backBuffer)
           if (!backBuffer.length) {
             this.ended = true
             this.frontBuffered = false
             this.backBufferOffset = BUFFER_LENGTH
           }
           else {
-            await this.pull(frontBuffer)
+            this.frontPts = await this.pull(frontBuffer)
             if (!frontBuffer.length) {
               this.ended = true
               this.frontBuffered = false
@@ -130,14 +137,14 @@ export default class AudioSourceWorkletProcessor extends AudioWorkletProcessorBa
           const backBuffer = []
           const frontBuffer = []
 
-          await this.pull(backBuffer)
+          this.backPts = await this.pull(backBuffer)
           if (!backBuffer.length) {
             this.ended = true
             this.frontBuffered = false
-            this.backBufferOffset === BUFFER_LENGTH
+            this.backBufferOffset = BUFFER_LENGTH
           }
           else {
-            await this.pull(frontBuffer)
+            this.frontPts = await this.pull(frontBuffer)
             if (!frontBuffer.length) {
               this.ended = true
               this.frontBuffered = false
@@ -183,6 +190,7 @@ export default class AudioSourceWorkletProcessor extends AudioWorkletProcessorBa
         case 'unpause': {
           this.pause = false
           this.ipcPort.reply(request)
+          this.notifyClock()
           break
         }
       }
@@ -190,13 +198,23 @@ export default class AudioSourceWorkletProcessor extends AudioWorkletProcessorBa
   }
 
   private async pull(data: Float32Array[]) {
-    const buffer: ArrayBuffer | number = await this.pullIPC.request('pullBuffer', {
-      nbSamples: BUFFER_LENGTH * 128
+    const result: ArrayBuffer | number | { pcm: ArrayBuffer, pts: number } = await this.pullIPC.request('pullBuffer', {
+      nbSamples: BUFFER_LENGTH * 128,
+      withPts: true
     })
-    if (is.number(buffer)) {
+    let pts = NaN
+    if (is.number(result)) {
       this.ended = true
     }
     else {
+      let buffer: ArrayBuffer
+      if (is.arrayBuffer(result)) {
+        buffer = result
+      }
+      else {
+        buffer = result.pcm
+        pts = result.pts
+      }
       const float = new Float32Array(buffer)
       for (let i = 0; i < this.channels; i++) {
         data[i] = float.subarray(i * BUFFER_LENGTH * 128, (i + 1) * BUFFER_LENGTH * 128)
@@ -204,6 +222,22 @@ export default class AudioSourceWorkletProcessor extends AudioWorkletProcessorBa
     }
     if (this.afterPullResolve) {
       this.afterPullResolve()
+    }
+    return pts
+  }
+
+  /**
+   * Tells the node which media time is playing now: the buffer in play started at backPts, and backBufferOffset
+   * quanta of it are already out. currentTime is the context time of the quantum being rendered.
+   */
+  private notifyClock() {
+    if (this.backBuffer && this.backPts === this.backPts) {
+      this.ipcPort.notify('clock', {
+        pts: this.backPts,
+        time: currentTime,
+        offset: this.backBufferOffset * 128,
+        length: BUFFER_LENGTH * 128
+      })
     }
   }
 
@@ -217,8 +251,11 @@ export default class AudioSourceWorkletProcessor extends AudioWorkletProcessorBa
       return false
     }
 
+    this.backPts = this.frontPts
+    this.frontPts = NaN
     this.frontBuffered = false
-    this.pull(this.frontBuffer).then(() => {
+    this.pull(this.frontBuffer).then((pts) => {
+      this.frontPts = pts
       this.frontBuffered = true
     })
     return true
@@ -249,6 +286,9 @@ export default class AudioSourceWorkletProcessor extends AudioWorkletProcessorBa
       const output = outputs[0]
       for (let i = 0; i < this.channels; i++) {
         output[i].set(this.backBuffer[i].subarray(this.backBufferOffset * 128, (this.backBufferOffset + 1) * 128), 0)
+      }
+      if (this.backBufferOffset === 0) {
+        this.notifyClock()
       }
       this.backBufferOffset++
       if (!this.firstRendered) {

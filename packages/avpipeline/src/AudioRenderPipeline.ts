@@ -6,6 +6,8 @@
  *
  * 此文件是 libmedia 的一部分
  * This file is part of libmedia.
+ *
+ * Modified for StellaPlay (https://github.com/lunosat/libmedia), 2026-12; see CHANGES-stellaplay.md
  * 
  * libmedia 是自由软件；您可以根据 GNU Lesser General Public License（GNU LGPL）3.1
  * 或任何其更新的版本条款重新分发或修改它
@@ -142,6 +144,17 @@ type SelfTask = AudioRenderTaskOptions & {
   playPitch: double
 
   useStretchpitcher: boolean
+  /**
+   * The stretchpitcher stays in the chain once used, until the next seek or restart: taking it out (flush) and
+   * putting it back (TDStretch skips input at the beginning) on every rate change makes audible gaps.
+   */
+  stretchpitcherSticky: boolean
+  stretchpitcherOpening: Promise<void>
+
+  /**
+   * Duration (ms) of the last frame pulled from the decoder, to know the media time right after it.
+   */
+  lastFrameDuration: double
 
   firstPlayed: boolean
   lastNotifyPTS: int64
@@ -211,6 +224,9 @@ export default class AudioRenderPipeline extends Pipeline {
       playPitch: 1,
 
       useStretchpitcher: false,
+      stretchpitcherSticky: false,
+      stretchpitcherOpening: null,
+      lastFrameDuration: 0,
       lastNotifyPTS: 0n,
       currentPTS: NOPTS_VALUE_BIGINT,
       lastMasterPts: NOPTS_VALUE_BIGINT,
@@ -258,24 +274,11 @@ export default class AudioRenderPipeline extends Pipeline {
         return audioFrame as number
       }
       else {
-        if (task.playRate !== 1
-          || task.playTempo !== 1
-          || task.playPitch !== 1
-          || task.enableJitterBuffer
-        ) {
+        if (this.wantStretchpitcher(task) || task.stretchpitcherSticky) {
           task.useStretchpitcher = true
+          task.stretchpitcherSticky = true
           if (!task.stretchpitcher) {
-            const stretchpitcher = new StretchPitcher({
-              resource: task.stretchpitcherResource
-            })
-            task.stretchpitcher = stretchpitcher
-            await stretchpitcher.open({
-              sampleRate: options.playSampleRate,
-              channels: options.playChannels
-            })
-            stretchpitcher.setTempo(task.playTempo)
-            stretchpitcher.setPitch(task.playPitch)
-            stretchpitcher.setRate(task.playRate)
+            await this.openStretchpitcher(task)
           }
           if (task.resampler) {
             // 重置 resampler，我们需要非 planar 数据
@@ -309,6 +312,7 @@ export default class AudioRenderPipeline extends Pipeline {
           task.masterTimer.setMasterTime(pts)
         }
         task.currentPTS = pts
+        task.lastFrameDuration = audioFrame.sampleRate > 0 ? audioFrame.nbSamples * 1000 / audioFrame.sampleRate : 0
         task.stats.audioFrameRenderCount++
         task.stats.audioNextTime = pts
 
@@ -612,7 +616,7 @@ export default class AudioRenderPipeline extends Pipeline {
             break
           }
           else {
-            this.syncPts(task, pcmBuffer.maxnbSamples)
+            this.syncPts(task, pcmBuffer.maxnbSamples, request.params.queued)
           }
 
           const ret = await receiveToPCMBuffer(pcmBuffer)
@@ -664,12 +668,12 @@ export default class AudioRenderPipeline extends Pipeline {
 
           if (diff > MASTER_SYNC_THRESHOLD && !task.audioMasterForce) {
             const pcm = new Uint8Array(task.outPCMBuffer.nbSamples * reinterpret_cast<int32>(sizeof(float)) * task.playChannels)
-            rightIPCPort.reply(request, pcm.buffer, null, [pcm.buffer])
+            rightIPCPort.reply(request, request.params.withPts ? { pcm: pcm.buffer, pts: NaN } : pcm.buffer, null, [pcm.buffer])
             this.fakeSyncPts(task)
             break
           }
           else {
-            this.syncPts(task, task.outPCMBuffer.maxnbSamples)
+            this.syncPts(task, task.outPCMBuffer.maxnbSamples, request.params.queued)
           }
 
           const ret = await receiveToPCMBuffer(addressof(task.outPCMBuffer))
@@ -684,7 +688,14 @@ export default class AudioRenderPipeline extends Pipeline {
             task.outPCMBuffer.nbSamples * reinterpret_cast<int32>(sizeof(float)) * task.playChannels
           ).slice()
 
-          rightIPCPort.reply(request, pcm.buffer, null, [pcm.buffer])
+          if (request.params.withPts) {
+            // media time (ms) of the first sample of this buffer: the player turns it into a fine audio clock
+            const pts = this.getBufferStartPts(task, task.outPCMBuffer.nbSamples)
+            rightIPCPort.reply(request, { pcm: pcm.buffer, pts }, null, [pcm.buffer])
+          }
+          else {
+            rightIPCPort.reply(request, pcm.buffer, null, [pcm.buffer])
+          }
 
           break
         }
@@ -695,15 +706,77 @@ export default class AudioRenderPipeline extends Pipeline {
     return 0
   }
 
-  private checkUseStretchpitcher(task: SelfTask) {
-    const use = task.playRate !== 1
+  /**
+   * Media time (ms) of the first of the nbSamples samples just written to an output buffer.
+   */
+  private getBufferStartPts(task: SelfTask, nbSamples: int32): double {
+    if (task.currentPTS === NOPTS_VALUE_BIGINT || !task.playSampleRate) {
+      return NaN
+    }
+    const sampleMs = 1000 / task.playSampleRate
+    let end: double
+    let speed = 1
+    if (task.useStretchpitcher && task.stretchpitcher) {
+      // everything pulled so far went into the stretchpitcher; what it still holds has not been played
+      end = Number(task.currentPTS) + task.lastFrameDuration - task.stretchpitcher.getLatency() * sampleMs
+      speed = task.playTempo * task.playRate
+    }
+    else if (task.waitPCMBuffer) {
+      end = Number(task.currentPTS) + task.waitPCMBufferPos * sampleMs
+    }
+    else {
+      end = Number(task.currentPTS) + task.lastFrameDuration
+    }
+    return end - nbSamples * sampleMs * speed
+  }
+
+  private wantStretchpitcher(task: SelfTask) {
+    return task.playRate !== 1
       || task.playTempo !== 1
       || task.playPitch !== 1
       || task.enableJitterBuffer
+  }
 
-    if (task.useStretchpitcher && !use) {
-      task.stretchpitcher.flush()
+  private openStretchpitcher(task: SelfTask) {
+    if (task.stretchpitcher) {
+      return Promise.resolve()
     }
+    if (!task.stretchpitcherOpening) {
+      task.stretchpitcherOpening = (async () => {
+        const stretchpitcher = new StretchPitcher({
+          resource: task.stretchpitcherResource
+        })
+        await stretchpitcher.open({
+          sampleRate: task.playSampleRate,
+          channels: task.playChannels
+        })
+        stretchpitcher.setTempo(task.playTempo)
+        stretchpitcher.setPitch(task.playPitch)
+        stretchpitcher.setRate(task.playRate)
+        task.stretchpitcher = stretchpitcher
+        task.stretchpitcherOpening = null
+      })()
+    }
+    return task.stretchpitcherOpening
+  }
+
+  /**
+   * Called when rate, tempo or pitch change. SoundTouch is meant to stay in the stream across parameter changes
+   * (flush() pads the tail with silence and clearInput() makes TDStretch skip input when it starts again), so
+   * nothing is flushed here: the stretchpitcher keeps processing at 1x until the next seek or restart.
+   */
+  private checkUseStretchpitcher(task: SelfTask) {
+    if (this.wantStretchpitcher(task) && !task.stretchpitcher) {
+      // open it now, off the pull path; the pull waits for the same promise if it gets there first
+      this.openStretchpitcher(task).catch((error) => {
+        logger.error(`open stretchpitcher failed: ${error}, taskId: ${task.taskId}`)
+      })
+    }
+  }
+
+  private resetStretchpitcherUse(task: SelfTask) {
+    // a seek/restart already breaks the stream: the stretchpitcher can leave the chain without a gap
+    task.stretchpitcherSticky = false
   }
 
   public setPlayRate(taskId: string, rate: double) {
@@ -731,6 +804,12 @@ export default class AudioRenderPipeline extends Pipeline {
   public async setPlayTempo(taskId: string, tempo: double) {
     const task = this.tasks.get(taskId)
     if (task) {
+      if (tempo !== 1 && !task.stretchpitcher) {
+        // switch only when the stretchpitcher is ready, so the next pull does not wait for its WebAssembly
+        await this.openStretchpitcher(task).catch((error) => {
+          logger.error(`open stretchpitcher failed: ${error}, taskId: ${task.taskId}`)
+        })
+      }
       task.playTempo = tempo
       task.stretchpitcher?.setTempo(tempo)
       this.checkUseStretchpitcher(task)
@@ -777,6 +856,7 @@ export default class AudioRenderPipeline extends Pipeline {
       if (task.stretchpitcher) {
         task.stretchpitcher.clear()
       }
+      this.resetStretchpitcherUse(task)
       if (task.waitPCMBuffer) {
         if (task.waitAVFrame) {
           // data 是 avframe 的引用，这里需要置空，防止 waitPCMBuffer 释放的时候将 avframe 的内存释放了
@@ -902,6 +982,7 @@ export default class AudioRenderPipeline extends Pipeline {
       if (task.stretchpitcher) {
         task.stretchpitcher.clear()
       }
+      this.resetStretchpitcherUse(task)
       this.clearFakePlayTimer(task)
       task.fakePlaySamples = 0n
       task.fakePlayStartTimestamp = 0
@@ -930,10 +1011,11 @@ export default class AudioRenderPipeline extends Pipeline {
     }
   }
 
-  private syncPts(task: SelfTask, maxnbSamples: int32) {
+  private syncPts(task: SelfTask, maxnbSamples: int32, queued?: int32) {
     const latency = (((task.useStretchpitcher ? task.stretchpitcher.getLatency() : 0)
         // 双缓冲，假定后缓冲播放到中间
-        + (maxnbSamples * 3 >>> 1)) / task.playSampleRate * 1000) >>> 0
+        // the node may tell how much it has scheduled ahead (AudioSourceBufferNode keeps a lookahead)
+        + (queued >= 0 ? queued + maxnbSamples : (maxnbSamples * 3 >>> 1))) / task.playSampleRate * 1000) >>> 0
     const currentPts = bigint.max(task.currentPTS - static_cast<int64>(latency), 0n)
     task.stats.audioCurrentTime = currentPts
     if (task.currentPTS - task.lastNotifyPTS >= 1000n) {

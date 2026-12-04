@@ -6,6 +6,8 @@
  *
  * 此文件是 libmedia 的一部分
  * This file is part of libmedia.
+ *
+ * Modified for StellaPlay (https://github.com/lunosat/libmedia), 2026-12; see CHANGES-stellaplay.md
  * 
  * libmedia 是自由软件；您可以根据 GNU Lesser General Public License（GNU LGPL）3.1
  * 或任何其更新的版本条款重新分发或修改它
@@ -632,6 +634,26 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
 
   static audioContext: AudioContext
   /**
+   * URL of the AudioWorklet processor file (audio-worklet.js of the build). When set, the processor is
+   * registered from this URL instead of a blob: URL, so pages whose CSP does not allow blob: in script-src
+   * can still use the AudioWorklet. Set it before the first player loads audio.
+   */
+  static audioWorkletUrl: string | URL
+  /**
+   * Same as audioWorkletUrl, for the processor used with threads (crossOriginIsolated pages).
+   */
+  static audioWorkletThreadsUrl: string | URL
+  /**
+   * How long (ms) to wait for the AudioWorklet registration before falling back to AudioBufferSourceNode.
+   * Some environments (headless browsers, a blocked CSP) leave addModule pending forever.
+   */
+  static audioWorkletTimeout: number = 5000
+  /**
+   * true once the AudioWorklet processor is registered, false if registration failed or timed out.
+   */
+  static audioWorkletReady: boolean = false
+  private static audioWorkletRegistering: Promise<boolean>
+  /**
    * @hidden
    */
   static Resource: Map<string, WebAssemblyResource | ArrayBuffer> = new Map()
@@ -662,6 +684,14 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
   private audioRender2AudioWorkletChannel: MessageChannel
 
   private audioSourceNode: AudioSourceWorkletNode | AudioSourceBufferNode
+  /**
+   * Fine audio clock: context times (s) at which known media times (ms) were coming out, the newest last
+   */
+  private audioClockAnchors: { pts: number, time: number, end: number, rate: number }[] = []
+  /**
+   * Audio clock value while paused or seeking (NaN when unknown)
+   */
+  private audioClockHold: number = NaN
   private gainNode: GainNode
 
   private formatContext: AVFormatContextInterface
@@ -2345,7 +2375,7 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
     if (audioStream && options.audio) {
       this.fire(eventType.PROGRESS, [AVPlayerProgress.LOAD_AUDIO_DECODER, audioStream])
       this.selectedAudioStream = audioStream
-      await AVPlayer.startAudioPipeline(this.options.enableWorker)
+      await AVPlayer.startAudioPipeline(this.options.enableWorker, this.options.enableAudioWorklet)
 
       if (AVPlayer.audioContext.state === 'suspended'
         // @ts-ignore
@@ -2568,7 +2598,10 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
 
       // 创建一个音频源节点
       let AudioSource: typeof AudioSourceWorkletNode | typeof AudioSourceBufferNode
-      if (support.audioWorklet && this.options.enableAudioWorklet) {
+      if (support.audioWorklet
+        && this.options.enableAudioWorklet
+        && await AVPlayer.registerAudioWorklet()
+      ) {
         AudioSource = AudioSourceWorkletNode
       }
       else {
@@ -2585,6 +2618,9 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
           },
           onStutter: () => {
             this.onAudioStutter()
+          },
+          onClock: (pts: number, time: number, offset: number, length: number) => {
+            this.onAudioClock(pts, time, offset, length)
           }
         },
         {
@@ -2899,6 +2935,7 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
         promises.push(AVPlayer.MSEThread.pause(this.taskId))
       }
       else {
+        this.holdAudioClock(this.getAudioClock())
         if (this.audioSourceNode) {
           promises.push(this.audioSourceNode.request('pause'))
           // stop fake play
@@ -3080,6 +3117,7 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
     if (!this.isLive_) {
       this.lastStatus = this.status
       this.status = AVPlayerStatus.SEEKING
+      this.holdAudioClock(NaN)
 
       this.fire(eventType.SEEKING)
 
@@ -4269,6 +4307,90 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
     }
   }
 
+  private onAudioClock(pts: number, time: number, offset: number, length: number) {
+    const sampleRate = AVPlayer.audioContext?.sampleRate
+    if (!(pts === pts) || !sampleRate) {
+      return
+    }
+    const rate = this.playRate
+    const start = time - offset / sampleRate
+    const anchors = this.audioClockAnchors
+    // a buffer scheduled ahead (AudioSourceBufferNode) comes after the one playing now: keep them in time order
+    while (anchors.length && anchors[anchors.length - 1].time >= start) {
+      anchors.pop()
+    }
+    anchors.push({ pts, time: start, end: pts + length / sampleRate * 1000 * rate, rate })
+    if (anchors.length > 16) {
+      anchors.shift()
+    }
+    this.audioClockHold = NaN
+  }
+
+  private holdAudioClock(value: number) {
+    this.audioClockAnchors.length = 0
+    this.audioClockHold = value
+  }
+
+  /**
+   * Media time (ms, as a double) of the audio coming out of the speakers now, with the precision of the audio
+   * context clock. currentTime only moves when the stats reach this thread (every 500 ms without threads).
+   *
+   * NaN when there is no audio clock yet (before the first buffer, right after a seek, no audio, MSE mode).
+   */
+  public getAudioClock(): number {
+    const context = AVPlayer.audioContext
+    if (this.useMSE || !context || context.state !== 'running') {
+      // a suspended context plays nothing: the renderer runs on the wall clock then (fakePlay)
+      return NaN
+    }
+    if (this.status !== AVPlayerStatus.PLAYED || !this.audioClockAnchors.length) {
+      return this.audioClockHold
+    }
+    let now = context.currentTime
+    if (context.getOutputTimestamp) {
+      // the sample at the speakers now, not the one being rendered (output latency)
+      const output = context.getOutputTimestamp()
+      if (output.contextTime > 0) {
+        now = output.contextTime
+      }
+    }
+    const anchors = this.audioClockAnchors
+    let anchor = anchors[0]
+    for (let i = anchors.length - 1; i >= 0; i--) {
+      if (anchors[i].time <= now) {
+        anchor = anchors[i]
+        break
+      }
+    }
+    const value = anchor.pts + (now - anchor.time) * 1000 * anchor.rate
+    // a stalled source stops the clock at the end of the last buffer instead of running ahead
+    return Math.max(anchor.pts, Math.min(value, anchor.end))
+  }
+
+  /**
+   * End (ms) of what is demuxed and waiting to be decoded, from the packet queues of the selected streams.
+   * NaN when unknown.
+   */
+  public getBufferedTime(): number {
+    if (this.useMSE) {
+      const media = this.video || this.audio
+      if (media && media.buffered.length) {
+        return media.buffered.end(media.buffered.length - 1) * 1000
+      }
+      return NaN
+    }
+    const stats = this.GlobalData.stats
+    const now = Number(this.currentTime)
+    let ahead = Infinity
+    if (this.selectedVideoStream && stats.videoEncodeFramerate > 0) {
+      ahead = Math.min(ahead, stats.videoPacketQueueLength / stats.videoEncodeFramerate * 1000)
+    }
+    if (this.selectedAudioStream && stats.audioEncodeFramerate > 0) {
+      ahead = Math.min(ahead, stats.audioPacketQueueLength / stats.audioEncodeFramerate * 1000)
+    }
+    return ahead === Infinity ? NaN : now + ahead
+  }
+
   /**
    * 获取统计数据
    * 
@@ -4608,7 +4730,7 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
     })
   }
 
-  static async startAudioContext() {
+  static async startAudioContext(enableAudioWorklet: boolean = true) {
     if (!AVPlayer.audioContext) {
       AVPlayer.audioContext = new (AudioContext || webkitAudioContext)()
     }
@@ -4619,40 +4741,79 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
       })
     })
 
-    if (support.audioWorklet) {
-      if (defined(ENV_WEBPACK) && !defined(ENV_CSP)) {
+    if (enableAudioWorklet) {
+      await AVPlayer.registerAudioWorklet()
+    }
+  }
+
+  /**
+   * Registers the AudioWorklet processor once per AudioContext. Never rejects and never hangs: a failure or a
+   * registration slower than audioWorkletTimeout resolves to false, and the players use AudioBufferSourceNode.
+   */
+  static registerAudioWorklet(): Promise<boolean> {
+    if (AVPlayer.audioWorkletRegistering) {
+      return AVPlayer.audioWorkletRegistering
+    }
+    if (!support.audioWorklet || !AVPlayer.audioContext) {
+      return Promise.resolve(false)
+    }
+    const threads = defined(ENABLE_THREADS)
+      && cheapConfig.USE_THREADS
+      && (!browser.safari || browser.checkVersion(browser.version, '16.1', true))
+      && (!os.ios || browser.checkVersion(os.version, '16.1', true))
+
+    const register = async () => {
+      const url = threads ? AVPlayer.audioWorkletThreadsUrl : AVPlayer.audioWorkletUrl
+      if (url) {
+        await AVPlayer.audioContext.audioWorklet.addModule(url)
+      }
+      else if (defined(ENV_WEBPACK) && !defined(ENV_CSP)) {
         await registerProcessor(
           AVPlayer.audioContext,
-          defined(ENABLE_THREADS)
-          && cheapConfig.USE_THREADS
-          && (!browser.safari || browser.checkVersion(browser.version, '16.1', true))
-          && (!os.ios || browser.checkVersion(os.version, '16.1', true))
+          threads
             ? require.resolve('../../avrender/src/pcm/AudioSourceWorkletProcessor2')
             : require.resolve('../../avrender/src/pcm/AudioSourceWorkletProcessor')
         )
       }
       else {
-        await AVPlayer.audioContext.audioWorklet.addModule(defined(ENABLE_THREADS)
-          && cheapConfig.USE_THREADS
-          && (!browser.safari || browser.checkVersion(browser.version, '16.1', true))
-          && (!os.ios || browser.checkVersion(os.version, '16.1', true))
+        await AVPlayer.audioContext.audioWorklet.addModule(threads
           ? new URL('../../avrender/dist/AudioSourceWorkletProcessor2Worklet.js', import.meta.url)
           : new URL('../../avrender/dist/AudioSourceWorkletProcessorWorklet.js', import.meta.url))
       }
+      return true
     }
+
+    let timer: ReturnType<typeof setTimeout>
+    AVPlayer.audioWorkletRegistering = Promise.race([
+      register().catch((error) => {
+        logger.warn(`register audio worklet failed, fallback to AudioBufferSourceNode: ${error}`)
+        return false
+      }),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => {
+          logger.warn(`register audio worklet timeout(${AVPlayer.audioWorkletTimeout}ms), fallback to AudioBufferSourceNode`)
+          resolve(false)
+        }, AVPlayer.audioWorkletTimeout)
+      })
+    ]).then((ready) => {
+      clearTimeout(timer)
+      AVPlayer.audioWorkletReady = ready
+      return ready
+    })
+    return AVPlayer.audioWorkletRegistering
   }
 
   /**
    * @hidden
    */
-  static async startAudioPipeline(enableWorker: boolean = true) {
+  static async startAudioPipeline(enableWorker: boolean = true, enableAudioWorklet: boolean = true) {
     if (AVPlayer.AudioThreadReady) {
       return AVPlayer.AudioThreadReady
     }
 
     return AVPlayer.AudioThreadReady = new Promise(async (resolve) => {
 
-      await AVPlayer.startAudioContext()
+      await AVPlayer.startAudioContext(enableAudioWorklet)
 
       if (cheapConfig.USE_THREADS || !support.worker || !enableWorker || !defined(ENABLE_WORKER_PROXY)) {
         AVPlayer.AudioDecoderThread = await createThreadFromClass(AudioDecodePipeline, {
