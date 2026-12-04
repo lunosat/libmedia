@@ -30,6 +30,13 @@ GPL-3.0-or-later; their source (FFmpeg from [zhaohappy/FFmpeg](https://github.co
   clock given to the video stays right.
 - Fixed `restart` in `AudioSourceWorkletProcessor` (`===` instead of `=`).
 
+### Formats
+
+- **AC-3 at 44.1 kHz in MPEG-PS and MPEG-TS** (`Ac32RawFilter`). The frame duration in microseconds
+  (1536 / 44100 × 10⁶) is not an integer and went to `BigInt()` without truncation, so `load()` failed with
+  "analyze stream failed, ret: -2" (`RangeError ... can't be converted to BigInt`). This is what broke `.mpg`/`.vob`
+  files with AC-3 audio; MPEG-PS itself demuxes fine.
+
 ### Clock and buffer
 
 - **`player.getAudioClock()`**: media time (ms) of the audio at the speakers, from the AudioContext clock
