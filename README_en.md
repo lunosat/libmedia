@@ -1,3 +1,5 @@
+> **lunosat/libmedia** — fork used by StellaPlay (branch `stellaplay`, versions `1.4.0-sp.N`). Changes from upstream: [CHANGES-stellaplay.md](CHANGES-stellaplay.md). Upstream: [zhaohappy/libmedia](https://github.com/zhaohappy/libmedia).
+
 libmedia
 ======
 English | [中文](README.md) | [Document](https://zhaohappy.github.io/libmedia/docs)
