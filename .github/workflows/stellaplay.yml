@@ -1,0 +1,131 @@
+# Builds libmedia for StellaPlay: the UMD player, the AudioWorklet processors and the FFmpeg WebAssembly decoders,
+# all from source (FFmpeg pinned below). A tag v<version>-sp.<n> publishes a release with the package, the
+# sha256 list and the corresponding source (LGPL-3.0 for libmedia, GPL-3.0 for the FFmpeg builds).
+name: stellaplay build
+
+on:
+  push:
+    branches: [stellaplay]
+    tags: ['v*-sp.*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  EMSDK_VERSION: 3.1.67
+  FFMPEG_REPO: https://github.com/zhaohappy/FFmpeg.git
+  # branch libmedia7.0 (n7.0.1 + libmedia patches)
+  FFMPEG_COMMIT: 3a14ab29692763e561610412cdeb1985da4e3cd8
+
+jobs:
+  util:
+    name: ffmpeg util (${{ matrix.variant }})
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        include:
+          - { variant: base, simd: 0, atomic: 0, dir: ffmpeg }
+          - { variant: simd, simd: 1, atomic: 1, dir: ffmpeg-simd }
+    steps:
+      - uses: actions/checkout@v4
+        with: { submodules: true }
+      - uses: ./.github/actions/sp-setup
+      - run: ./build/build-ffmpeg-util.sh ${{ matrix.simd }} ${{ matrix.atomic }} 0
+      - uses: actions/upload-artifact@v4
+        with:
+          name: util-${{ matrix.variant }}
+          path: lib/${{ matrix.dir }}
+
+  decoder:
+    name: decoder ${{ matrix.name }}${{ matrix.simd == 1 && '-simd' || '' }}
+    needs: util
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        name: [mpeg4, msmpeg4, mpeg2video, h264, hevc, mp3, aac, ac3, eac3, dca, vorbis, opus, flac, pcm, adpcm, truehd, mp2, alac, amr]
+        simd: [0]
+        include:
+          - { name: h264, simd: 1 }
+          - { name: hevc, simd: 1 }
+    steps:
+      - uses: actions/checkout@v4
+        with: { submodules: true }
+      - uses: ./.github/actions/sp-setup
+      - uses: actions/download-artifact@v4
+        with: { name: util-base, path: lib/ffmpeg }
+      - uses: actions/download-artifact@v4
+        with: { name: util-simd, path: lib/ffmpeg-simd }
+      - run: |
+          ./build/build-ffmpeg-decoder.sh ${{ matrix.name }} ${{ matrix.simd }} ${{ matrix.simd }} 0
+          ./build/build-decoder.sh ${{ matrix.name }} ${{ matrix.simd }} ${{ matrix.simd }} 0
+          file=dist/decode/${{ matrix.name }}${{ matrix.simd == 1 && '-simd' || '' }}.wasm
+          test -s "$file" && ls -la "$file"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wasm-${{ matrix.name }}${{ matrix.simd == 1 && '-simd' || '' }}
+          path: dist/decode/${{ matrix.name }}${{ matrix.simd == 1 && '-simd' || '' }}.wasm
+          if-no-files-found: error
+
+  audio-tools:
+    name: resample + stretchpitch
+    needs: util
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with: { submodules: true }
+      - uses: ./.github/actions/sp-setup
+        with: { ffmpeg: 'false' }
+      - uses: actions/download-artifact@v4
+        with: { name: util-base, path: lib/ffmpeg }
+      - run: |
+          ./build/build-resample.sh 0 0 0
+          ./build/build-stretchpitch.sh 0 0 0
+          ls -la dist/resample/resample.wasm dist/stretchpitch/stretchpitch.wasm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wasm-audio-tools
+          path: |
+            dist/resample/resample.wasm
+            dist/stretchpitch/stretchpitch.wasm
+          if-no-files-found: error
+
+  js:
+    name: player js
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with: { submodules: true }
+      - uses: ./.github/actions/sp-setup
+        with: { ffmpeg: 'false', emsdk: 'false' }
+      - run: npx tsc --noEmit -p packages/avplayer/tsconfig.json
+      - run: |
+          npx tsx ./node_modules/webpack/bin/webpack.js --env avplayer=1 release=1 dist=$PWD/out/js
+          npx tsx ./node_modules/webpack/bin/webpack.js --env pcm_worklet_processor=1 release=1 dist=$PWD/out/worklet
+      - uses: actions/upload-artifact@v4
+        with: { name: js, path: out }
+
+  package:
+    needs: [decoder, audio-tools, js]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with: { submodules: true, fetch-depth: 0 }
+      - uses: ./.github/actions/sp-setup
+        with: { emsdk: 'false' }
+      - uses: actions/download-artifact@v4
+        with: { path: artifacts }
+      - id: pkg
+        run: ./build/stellaplay/package.sh artifacts out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libmedia-${{ steps.pkg.outputs.version }}
+          path: out
+      - if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" out/*.tar.gz out/*.sha256 \
+            --title "libmedia ${{ steps.pkg.outputs.version }}" \
+            --notes-file out/RELEASE.md --prerelease

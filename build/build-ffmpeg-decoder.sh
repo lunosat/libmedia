@@ -168,6 +168,22 @@ if [[ $decode == "wma" ]]; then
   EXTRACOMPONENTS="$EXTRACOMPONENTS --enable-decoder=wmav2 --enable-decoder=wmapro --enable-decoder=wmavoice --enable-decoder=wmalossless"
 fi
 
+# StellaPlay: audio decoders that libmedia demuxes but did not ship
+if [[ $decode == "mp2" ]]; then
+  realDecoder="mp2"
+  EXTRACOMPONENTS="$EXTRACOMPONENTS --enable-decoder=mp2float --enable-decoder=mp1 --enable-decoder=mp1float"
+fi
+
+if [[ $decode == "truehd" ]]; then
+  realDecoder="truehd"
+  EXTRACOMPONENTS="$EXTRACOMPONENTS --enable-decoder=mlp"
+fi
+
+if [[ $decode == "amr" ]]; then
+  realDecoder="amrnb"
+  EXTRACOMPONENTS="$EXTRACOMPONENTS --enable-decoder=amrwb"
+fi
+
 if [[ $decode == "pcm" ]]; then
   realDecoder="pcm_alaw"
   EXTRACOMPONENTS="

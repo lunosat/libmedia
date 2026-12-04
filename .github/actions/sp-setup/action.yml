@@ -1,0 +1,41 @@
+name: StellaPlay build setup
+description: Node, pnpm deps, emsdk (cached) and the pinned FFmpeg source next to the repository
+inputs:
+  ffmpeg:
+    description: fetch the FFmpeg source into ../FFmpeg
+    default: 'true'
+  emsdk:
+    description: install emsdk into ../emsdk
+    default: 'true'
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 22
+    - uses: pnpm/action-setup@v4
+      with:
+        version: 10
+    - shell: bash
+      run: pnpm install --frozen-lockfile --ignore-scripts
+    - if: inputs.emsdk == 'true'
+      id: emsdk-cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ github.workspace }}/../emsdk
+        key: emsdk-${{ env.EMSDK_VERSION }}-${{ runner.os }}
+    - if: inputs.emsdk == 'true' && steps.emsdk-cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        git clone -q https://github.com/emscripten-core/emsdk.git ../emsdk
+        cd ../emsdk
+        ./emsdk install "$EMSDK_VERSION"
+        ./emsdk activate "$EMSDK_VERSION"
+    - if: inputs.ffmpeg == 'true'
+      shell: bash
+      run: |
+        mkdir -p ../FFmpeg && cd ../FFmpeg
+        git init -q
+        git fetch -q --depth 1 "$FFMPEG_REPO" "$FFMPEG_COMMIT"
+        git checkout -q FETCH_HEAD
+        git log -1 --format='FFmpeg %H %s'
