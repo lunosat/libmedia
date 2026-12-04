@@ -6,6 +6,8 @@
  *
  * 此文件是 libmedia 的一部分
  * This file is part of libmedia.
+ *
+ * Modified for StellaPlay (https://github.com/lunosat/libmedia), 2026-12; see CHANGES-stellaplay.md
  * 
  * libmedia 是自由软件；您可以根据 GNU Lesser General Public License（GNU LGPL）3.1
  * 或任何其更新的版本条款重新分发或修改它
@@ -37,6 +39,8 @@ import AssDecoder from './decoder/AssDecoder'
 import TtmlDecoder from './decoder/TtmlDecoder'
 import TimedTextDecoder from './decoder/TimedTextDecoder'
 import TextDecoder from './decoder/TextDecoder'
+import PgsDecoder from './decoder/PgsDecoder'
+import VobSubDecoder from './decoder/VobSubDecoder'
 
 export type SubtitleDecoderOptions = {
   onReceiveSubtitle?: (subtitle: AVSubtitle) => void
@@ -104,6 +108,12 @@ export default class SubtitleDecoder {
       case AVCodecID.AV_CODEC_ID_SSA:
       case AVCodecID.AV_CODEC_ID_ASS:
         this.decoder = new AssDecoder()
+        break
+      case AVCodecID.AV_CODEC_ID_HDMV_PGS_SUBTITLE:
+        this.decoder = new PgsDecoder()
+        break
+      case AVCodecID.AV_CODEC_ID_DVD_SUBTITLE:
+        this.decoder = new VobSubDecoder(parameters)
         break
       default:
         return errorType.CODEC_NOT_SUPPORT

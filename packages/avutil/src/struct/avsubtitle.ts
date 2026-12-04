@@ -6,6 +6,8 @@
  *
  * 此文件是 libmedia 的一部分
  * This file is part of libmedia.
+ *
+ * Modified for StellaPlay (https://github.com/lunosat/libmedia), 2026-12; see CHANGES-stellaplay.md
  * 
  * libmedia 是自由软件；您可以根据 GNU Lesser General Public License（GNU LGPL）3.1
  * 或任何其更新的版本条款重新分发或修改它
@@ -42,13 +44,37 @@ export const enum AVSubtitleType {
    * Formatted text, the ass field must be set by the decoder and is
    * authoritative. pict and text fields may contain approximations.
    */
-  SUBTITLE_ASS
+  SUBTITLE_ASS,
+  /**
+   * A bitmap (PGS, VobSub): the bitmap field must be set by the decoder. Appended after the upstream values.
+   */
+  SUBTITLE_BITMAP
+}
+
+/**
+ * AVSubtitleRect.flags: shown even when subtitles are off (forced)
+ */
+export const AV_SUBTITLE_FLAG_FORCED = 0x00000001
+
+export interface AVSubtitleBitmap {
+  /**
+   * position and size in the coordinate space of AVSubtitle.width × AVSubtitle.height
+   */
+  x: int32
+  y: int32
+  width: int32
+  height: int32
+  /**
+   * RGBA, width × height × 4 bytes, not premultiplied
+   */
+  data: Uint8ClampedArray
 }
 
 export interface AVSubtitleRect {
   flags: int32
   type: AVSubtitleType
   text: string
+  bitmap?: AVSubtitleBitmap
 }
 
 export interface AVSubtitle {
@@ -56,4 +82,14 @@ export interface AVSubtitle {
   duration: int64
   timeBase: AVRational
   rects: AVSubtitleRect[]
+  /**
+   * Size of the canvas the bitmap rects refer to (the video size for PGS and VobSub)
+   */
+  width?: int32
+  height?: int32
+  /**
+   * Bitmap subtitles often do not know their end: a subtitle with this set ends when the next one of the
+   * same stream starts (an empty one only ends the previous). duration is then a provisional upper bound.
+   */
+  endsAtNext?: boolean
 }

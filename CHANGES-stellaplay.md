@@ -37,6 +37,24 @@ GPL-3.0-or-later; their source (FFmpeg from [zhaohappy/FFmpeg](https://github.co
   "analyze stream failed, ret: -2" (`RangeError ... can't be converted to BigInt`). This is what broke `.mpg`/`.vob`
   files with AC-3 audio; MPEG-PS itself demuxes fine.
 
+- **DVD subtitles in MPEG-PS arrive on time** (`IMpegpsFormat`). The demuxer closed a packet only when the next
+  PES of the same stream started; for a subtitle stream that is the next subtitle, so every subtitle reached the
+  player seconds late (when the next one was read) and the last one never did. A DVD SPU starts with its size,
+  so it now goes out as soon as it is whole.
+
+### Subtitles
+
+- **Bitmap subtitles: PGS and VobSub** (`PgsDecoder`, `VobSubDecoder`, `AVSubtitleType.SUBTITLE_BITMAP`).
+  `S_HDMV/PGS` (Blu-ray, MKV and .sup) and `S_VOBSUB` / DVD subtitles (MKV with the .idx header, VOB/MPEG-PS)
+  are decoded in JS into RGBA rects and drawn on a canvas in the subtitle box, scaled with the video. PGS uses
+  the palette from the stream (BT.709 above 576 lines, BT.601 below); VobSub uses the .idx palette, or grey
+  levels as FFmpeg guesses them when there is none (VOB). A subtitle without an end time (PGS always, VobSub
+  without a stop command) ends when the next one starts. The forced flag is kept in `AVSubtitleRect.flags`.
+- **The subtitle at the seek point is no longer dropped** (`AVPlayer.doSeek`). The render almost always has a
+  pull waiting; the first subtitle after the seek answered it and was then wiped by `reset()`, which ran after
+  the demuxer seek. It now runs before. A subtitle that started before the seek point is still lost (packets
+  before the keyframe are not read), as before, for text subtitles too.
+
 ### Clock and buffer
 
 - **`player.getAudioClock()`**: media time (ms) of the audio at the speakers, from the AudioContext clock

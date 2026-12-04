@@ -6,6 +6,8 @@
  *
  * 此文件是 libmedia 的一部分
  * This file is part of libmedia.
+ *
+ * Modified for StellaPlay (https://github.com/lunosat/libmedia), 2026-12; see CHANGES-stellaplay.md
  * 
  * libmedia 是自由软件；您可以根据 GNU Lesser General Public License（GNU LGPL）3.1
  * 或任何其更新的版本条款重新分发或修改它
@@ -23,7 +25,7 @@
  *
  */
 
-import AssRender from './AssRender'
+import AssRender, { type BitmapEvent } from './AssRender'
 import { type AssEvent, AssEventType, ass } from '@libmedia/avformat/internal'
 import { parseEffect } from 'ass-compiler/src/parser/effect'
 import { parseText } from 'ass-compiler/src/parser/text'
@@ -41,6 +43,7 @@ import {
   type AVPacketPool,
   type AVPacketRef,
   type AVCodecParameters,
+  type AVSubtitle,
   AVPacketPoolImpl,
   avRescaleQ2,
   destroyAVPacket,
@@ -225,7 +228,12 @@ export default class SubtitleRender {
 
   private render: AssRender
 
-  private queue: AssEvent[]
+  private queue: (AssEvent | BitmapEvent)[]
+
+  /**
+   * the last bitmap subtitle without an end time: it ends when the next one starts
+   */
+  private openBitmap: BitmapEvent | null
 
   private ended: boolean
 
@@ -246,6 +254,7 @@ export default class SubtitleRender {
     this.ended = false
     this.pulling = false
     this.queue = []
+    this.openBitmap = null
     this.delay = 0n
     this.demuxer2SubtitleRenderChannels = new Map()
     this.leftPorts = new Map()
@@ -282,7 +291,12 @@ export default class SubtitleRender {
           break
         }
         if (event.End > currentTime) {
-          this.render.render(event)
+          if ((event as BitmapEvent).bitmap) {
+            this.render.renderBitmap(event as BitmapEvent)
+          }
+          else {
+            this.render.render(event as AssEvent)
+          }
         }
         this.queue.shift()
       }
@@ -314,6 +328,10 @@ export default class SubtitleRender {
     }
     this.decoder = new SubtitleDecoder({
       onReceiveSubtitle: (subtitle) => {
+        if (subtitle.endsAtNext || subtitle.rects.some((rect) => rect.type === AVSubtitleType.SUBTITLE_BITMAP)) {
+          this.pushBitmap(subtitle)
+          return
+        }
         for (let i = 0; i < subtitle.rects.length; i++) {
           const rect = subtitle.rects[i]
           if (rect.type === AVSubtitleType.SUBTITLE_ASS) {
@@ -336,6 +354,31 @@ export default class SubtitleRender {
       }
     })
     this.decoder.open(this.options.codecpar)
+  }
+
+  private pushBitmap(subtitle: AVSubtitle) {
+    if (this.openBitmap && this.openBitmap.End > subtitle.pts) {
+      this.openBitmap.End = subtitle.pts
+    }
+    this.openBitmap = null
+    const rects = subtitle.rects.filter((rect) => rect.type === AVSubtitleType.SUBTITLE_BITMAP && rect.bitmap)
+    if (!rects.length) {
+      // an empty display set only clears the screen
+      return
+    }
+    const event: BitmapEvent = {
+      bitmap: true,
+      Start: subtitle.pts,
+      // ten hours: until the next one
+      End: subtitle.endsAtNext ? subtitle.pts + 36000000n : subtitle.pts + subtitle.duration,
+      width: subtitle.width || 0,
+      height: subtitle.height || 0,
+      rects: rects.map((rect) => rect.bitmap!)
+    }
+    if (subtitle.endsAtNext) {
+      this.openBitmap = event
+    }
+    this.queue.push(event)
   }
 
   private text2AssEvent(text: string, start: int64, end: int64) {
@@ -393,6 +436,9 @@ export default class SubtitleRender {
     else if (this.loop && currentPort === this.currentPort) {
       avpacket.pts = avRescaleQ2(avpacket.pts, addressof(avpacket.timeBase), AV_MILLI_TIME_BASE_Q)
       avpacket.duration = avRescaleQ2(avpacket.duration, addressof(avpacket.timeBase), AV_MILLI_TIME_BASE_Q)
+      // the decoders read times in the packet time base (VobSub adds its display delays to the pts)
+      avpacket.timeBase.num = 1
+      avpacket.timeBase.den = 1000
       const ret = this.decoder.decode(avpacket)
       if (this.avpacketPool) {
         this.avpacketPool.release(avpacket)
@@ -445,6 +491,7 @@ export default class SubtitleRender {
 
   public reset() {
     this.queue.length = 0
+    this.openBitmap = null
     this.render.clearAll()
   }
 

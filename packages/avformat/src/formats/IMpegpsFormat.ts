@@ -6,6 +6,8 @@
  *
  * 此文件是 libmedia 的一部分
  * This file is part of libmedia.
+ *
+ * Modified for StellaPlay (https://github.com/lunosat/libmedia), 2026-12; see CHANGES-stellaplay.md
  * 
  * libmedia 是自由软件；您可以根据 GNU Lesser General Public License（GNU LGPL）3.1
  * 或任何其更新的版本条款重新分发或修改它
@@ -810,6 +812,20 @@ export default class IMpegpsFormat extends IFormat {
     return -1
   }
 
+  private isSpuComplete(slice: MpegpsSlice) {
+    let length = 0
+    for (let i = 0; i < slice.buffers.length; i++) {
+      length += slice.buffers[i].length
+    }
+    const first = slice.buffers[0]
+    if (!first || first.length < 2 && slice.buffers.length < 2) {
+      return false
+    }
+    const head = first.length >= 2 ? first : concatTypeArray(Uint8Array, slice.buffers)
+    const size = (head[0] << 8) | head[1]
+    return size > 0 && length >= size
+  }
+
   private async readAVPacket_(formatContext: AVIFormatContext, avpacket: pointer<AVPacket>): Promise<number> {
 
     const handlePES = (context: MpegpsStreamContext, stream: AVStream) => {
@@ -853,6 +869,14 @@ export default class IMpegpsFormat extends IFormat {
           }
         }
         slice.buffers.push(this.context.pes.payload)
+        if (stream.codecpar.codecId === AVCodecID.AV_CODEC_ID_DVD_SUBTITLE && this.isSpuComplete(slice)) {
+          // A slice ends when the next PES of the stream starts: for subtitles that is the next subtitle,
+          // seconds later. The SPU starts with its own size, so it goes out as soon as it is whole.
+          this.parseSlice(slice, formatContext, avpacket, stream)
+          slice.buffers.length = 0
+          slice.pts = slice.dts = slice.pos = -1n
+          return false
+        }
         return true
       }
       else {

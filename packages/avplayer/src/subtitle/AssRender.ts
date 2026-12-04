@@ -7,6 +7,8 @@
  *
  * 此文件是 libmedia 的一部分
  * This file is part of libmedia.
+ *
+ * Modified for StellaPlay (https://github.com/lunosat/libmedia), 2026-12; see CHANGES-stellaplay.md
  * 
  * libmedia 是自由软件；您可以根据 GNU Lesser General Public License（GNU LGPL）3.1
  * 或任何其更新的版本条款重新分发或修改它
@@ -98,6 +100,20 @@ interface Store {
   delay: number
 }
 
+/**
+ * A bitmap subtitle (PGS, VobSub): the rects are placed on a canvas of width × height (the subtitle frame),
+ * stretched over the video like the ASS box. Start and End in ms; End may change after it is shown (PGS and
+ * VobSub without a stop time end when the next one starts).
+ */
+export interface BitmapEvent {
+  bitmap: true
+  Start: int64
+  End: int64
+  width: number
+  height: number
+  rects: { x: number, y: number, width: number, height: number, data: Uint8ClampedArray }[]
+}
+
 export interface AssRenderOptions {
   container: HTMLElement
   videoWidth?: number
@@ -141,6 +157,8 @@ export default class AssRender {
   private resize_: Function
 
   private options: AssRenderOptions
+
+  private bitmaps: { event: BitmapEvent, canvas: HTMLCanvasElement }[] = []
 
   constructor(dom: HTMLElement, options: AssRenderOptions = { container: dom.parentNode as HTMLElement }) {
     this.options = object.extend({}, options)
@@ -310,7 +328,33 @@ export default class AssRender {
     }
   }
 
+  public renderBitmap(event: BitmapEvent) {
+    const width = event.width || this.options.videoWidth || this.store.video.clientWidth
+    const height = event.height || this.options.videoHeight || this.store.video.clientHeight
+    const canvas = document.createElement('canvas')
+    canvas.width = width
+    canvas.height = height
+    canvas.style.cssText = 'position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none'
+    const context = canvas.getContext('2d')
+    if (context) {
+      for (let i = 0; i < event.rects.length; i++) {
+        const rect = event.rects[i]
+        if (rect.width > 0 && rect.height > 0) {
+          context.putImageData(new ImageData(rect.data as Uint8ClampedArray<ArrayBuffer>, rect.width, rect.height), rect.x, rect.y)
+        }
+      }
+    }
+    this.store.box.append(canvas)
+    this.bitmaps.push({ event, canvas })
+  }
+
   public clear(pts: int64) {
+    for (let i = this.bitmaps.length - 1; i >= 0; i--) {
+      if (this.bitmaps[i].event.End <= pts) {
+        this.bitmaps[i].canvas.remove()
+        this.bitmaps.splice(i, 1)
+      }
+    }
     const now = static_cast<double>(pts) / 1000
     for (let i = this.store.actives.length - 1; i >= 0; i -= 1) {
       const dia = this.store.actives[i]
@@ -320,7 +364,7 @@ export default class AssRender {
         this.store.actives.splice(i, 1)
       }
     }
-    return this.store.actives.length > 0
+    return this.store.actives.length > 0 || this.bitmaps.length > 0
   }
 
   public clearAll() {
@@ -330,6 +374,10 @@ export default class AssRender {
     }
     this.store.actives.length = 0
     this.store.space.length = 0
+    for (let i = 0; i < this.bitmaps.length; i++) {
+      this.bitmaps[i].canvas.remove()
+    }
+    this.bitmaps.length = 0
   }
 
   public resize() {

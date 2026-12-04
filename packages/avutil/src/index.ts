@@ -1,3 +1,4 @@
+// Modified for StellaPlay (https://github.com/lunosat/libmedia), 2026-12; see CHANGES-stellaplay.md
 export {
   AVDiscard,
   AVDisposition,
@@ -112,7 +113,9 @@ export {
 export {
   AVSubtitle,
   AVSubtitleRect,
-  AVSubtitleType
+  AVSubtitleBitmap,
+  AVSubtitleType,
+  AV_SUBTITLE_FLAG_FORCED
 } from './struct/avsubtitle'
 
 export {

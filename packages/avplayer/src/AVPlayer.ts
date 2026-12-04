@@ -484,7 +484,9 @@ export const AVPlayerSupportedCodecs = [
   AVCodecID.AV_CODEC_ID_SSA,
   AVCodecID.AV_CODEC_ID_TTML,
   AVCodecID.AV_CODEC_ID_MOV_TEXT,
-  AVCodecID.AV_CODEC_ID_TEXT
+  AVCodecID.AV_CODEC_ID_TEXT,
+  AVCodecID.AV_CODEC_ID_HDMV_PGS_SUBTITLE,
+  AVCodecID.AV_CODEC_ID_DVD_SUBTITLE
 ]
 
 export const AVPlayerMSESupportedCodecs = [
@@ -2984,6 +2986,12 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
       await options.onBeforeSeek()
     }
 
+    if (defined(ENABLE_SUBTITLE_RENDER) && this.subtitleRender) {
+      // Before the demuxer seeks: the render almost always has a pull waiting, and the first subtitle after
+      // the seek answers it. Reset after the seek dropped that subtitle (the one at the seek point).
+      this.subtitleRender.reset()
+    }
+
     let seekedTimestamp = NOPTS_VALUE_BIGINT
 
     if (defined(ENABLE_PROTOCOL_DASH) && this.isDash()
@@ -3089,7 +3097,6 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
       }
     }
     if (defined(ENABLE_SUBTITLE_RENDER) && this.subtitleRender) {
-      this.subtitleRender.reset()
       this.subtitleRender.start()
     }
   }
