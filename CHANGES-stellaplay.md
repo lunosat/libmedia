@@ -6,6 +6,22 @@ The WebAssembly decoders are FFmpeg builds configured with `--enable-gpl --enabl
 GPL-3.0-or-later; their source (FFmpeg from [zhaohappy/FFmpeg](https://github.com/zhaohappy/FFmpeg), branch
 `libmedia7.0`, plus the patches and scripts in this repository) is attached to every release.
 
+## 1.4.0-sp.2 (2026-12-05)
+
+### Video
+
+- **The video no longer falls behind the audio when rendering is slow** (`VideoRenderPipeline`). On the main thread
+  libmedia already skips late frames, but in a worker it rendered every frame however late: with a render slower
+  than the frame rate the video fell further behind each second (measured: 23 fps for a 24 fps film in fullscreen on a
+  3440×1440 screen, 0.5 s → 3.9 s behind in a minute) and only caught up after leaving fullscreen. Now a frame up to
+  100 ms late is always rendered, a later one every other frame, and in a worker a frame more than 400 ms late is
+  dropped until the video catches up (`videoFrameDropCount` counts them).
+- **The canvas is no larger than the video** (`ImageRender.setDevicePixelRatio`). The canvas was
+  `container × devicePixelRatio`, several times the video's pixels in fullscreen on a large or HiDPI screen, so every
+  frame cost more and looked the same (the browser scales it up). The render now uses
+  `min(devicePixelRatio, video / viewport)` as its pixel ratio (taking SAR and 90° rotation into account), kept up to
+  date on resize and when the video size changes: a 1920×804 film on 3440×1440 draws 1.5 MP per frame instead of 5.
+
 ## 1.4.0-sp.1 (2026-12-03)
 
 ### Audio

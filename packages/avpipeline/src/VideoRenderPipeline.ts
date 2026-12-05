@@ -6,6 +6,8 @@
  *
  * 此文件是 libmedia 的一部分
  * This file is part of libmedia.
+ *
+ * Modified for StellaPlay (https://github.com/lunosat/libmedia), 2026-12; see CHANGES-stellaplay.md
  * 
  * libmedia 是自由软件；您可以根据 GNU Lesser General Public License（GNU LGPL）3.1
  * 或任何其更新的版本条款重新分发或修改它
@@ -182,6 +184,10 @@ type SelfTask = VideoRenderTaskOptions & {
   lastRenderTimestamp: number
 
   avframePool: AVFramePoolImpl
+
+  // 上次按视频分辨率计算像素密度时的视频尺寸
+  fitVideoWidth: number
+  fitVideoHeight: number
 }
 
 export default class VideoRenderPipeline extends Pipeline {
@@ -234,6 +240,8 @@ export default class VideoRenderPipeline extends Pipeline {
       pausing: false,
 
       lastRenderTimestamp: 0,
+      fitVideoWidth: 0,
+      fitVideoHeight: 0,
       avframePool: new AVFramePoolImpl(accessof(options.avframeList), options.avframeListMutex)
     }
 
@@ -473,6 +481,8 @@ export default class VideoRenderPipeline extends Pipeline {
       task.render.enableHorizontalFlip(task.flipHorizontal ?? false)
       task.render.enableVerticalFlip(task.flipVertical ?? false)
       task.render.render(frame, (frame as AlphaVideoFrame).alpha)
+      task.fitVideoWidth = 0
+      this.fitPixelRatio(task)
       task.render.clear()
     }
     catch (error) {
@@ -668,9 +678,17 @@ export default class VideoRenderPipeline extends Pipeline {
           // 太晚的帧跳过渲染
           if (task.renderRedyed
             && !task.skipRender
-            && (inWorker || (-diff < 100n) || (task.renderFrameCount & 0x01n))
+            // 落后不到 100ms 每帧都渲染；更晚时隔帧渲染；在 worker 中落后超过 400ms 的帧全部丢弃直到追上
+            // (原来 worker 中从不丢帧：渲染跟不上时视频会一直落后于音频，比如全屏的大画布)
+            // up to 100ms late render every frame, later every other frame; in a worker drop every frame later than 400ms
+            // until it catches up (it used to never drop in a worker, so a render slower than the frame rate, e.g. a big
+            // fullscreen canvas, left the video behind the audio for good)
+            && ((-diff < 100n) || ((task.renderFrameCount & 0x01n) && (!inWorker || -diff < 400n)))
           ) {
             task.render.render(task.backFrame, (task.backFrame as AlphaVideoFrame).alpha)
+            if (task.render.getVideoWidth() !== task.fitVideoWidth || task.render.getVideoHeight() !== task.fitVideoHeight) {
+              this.fitPixelRatio(task)
+            }
             task.stats.videoFrameRenderCount++
             if (task.lastRenderTimestamp) {
               task.stats.videoFrameRenderIntervalMax = Math.max(
@@ -921,11 +939,50 @@ export default class VideoRenderPipeline extends Pipeline {
     }
   }
 
+  /**
+   * 画布像素不超过视频像素：全屏时 container * devicePixelRatio 可能是视频的数倍，每帧都更贵却不更清晰
+   * keep the canvas no larger than the video: in fullscreen container * devicePixelRatio can be several times the video,
+   * every frame costs more and looks the same (the browser scales the canvas up)
+   */
+  private fitPixelRatio(task: SelfTask) {
+    const render = task.render
+    if (!render) {
+      return
+    }
+    let videoWidth = render.getVideoWidth()
+    let videoHeight = render.getVideoHeight()
+    task.fitVideoWidth = videoWidth
+    task.fitVideoHeight = videoHeight
+    if (!videoWidth || !videoHeight || !task.viewportWidth || !task.viewportHeight || !task.devicePixelRatio) {
+      return
+    }
+    if (task.sar > 0) {
+      videoWidth *= task.sar
+    }
+    if (Math.abs(task.renderRotate ?? 0) % 180 === 90) {
+      const tmp = videoWidth
+      videoWidth = videoHeight
+      videoHeight = tmp
+    }
+    const ratio = Math.min(
+      task.devicePixelRatio,
+      Math.max(videoWidth / task.viewportWidth, videoHeight / task.viewportHeight, 0.25)
+    )
+    if (Math.abs(ratio - render.getDevicePixelRatio()) > 0.01) {
+      logger.info(`video render pixel ratio ${render.getDevicePixelRatio()} -> ${ratio}, video ${videoWidth}x${videoHeight}, viewport ${task.viewportWidth}x${task.viewportHeight}, taskId: ${task.taskId}`)
+      render.setDevicePixelRatio(ratio)
+    }
+  }
+
   public async resize(taskId: string, width: int32, height: int32) {
     const task = this.tasks.get(taskId)
     if (task) {
+      task.viewportWidth = width
+      task.viewportHeight = height
       if (task.render) {
         task.render.viewport(width, height)
+        task.fitVideoWidth = 0
+        this.fitPixelRatio(task)
         nextTick(() => {
           if (task.pausing && task.backFrame && task.render) {
             task.render.render(task.backFrame, (task.backFrame as AlphaVideoFrame).alpha)

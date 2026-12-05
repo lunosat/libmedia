@@ -6,6 +6,8 @@
  *
  * 此文件是 libmedia 的一部分
  * This file is part of libmedia.
+ *
+ * Modified for StellaPlay (https://github.com/lunosat/libmedia), 2026-12; see CHANGES-stellaplay.md
  * 
  * libmedia 是自由软件；您可以根据 GNU Lesser General Public License（GNU LGPL）3.1
  * 或任何其更新的版本条款重新分发或修改它
@@ -171,6 +173,26 @@ export default abstract class ImageRender {
     if (this.enableHDR !== enable) {
       this.enableHDR = enable
       this.onEnableHDRChange()
+    }
+  }
+
+  public getDevicePixelRatio() {
+    return this.options.devicePixelRatio
+  }
+
+  /**
+   * 改变画布的像素密度（画布像素 = 视口 * ratio），用于把画布限制在视频分辨率以内
+   * change the canvas pixel density (canvas pixels = viewport * ratio); used to keep the canvas no larger than the video
+   */
+  public setDevicePixelRatio(ratio: number) {
+    if (ratio > 0 && ratio !== this.options.devicePixelRatio) {
+      this.options.devicePixelRatio = ratio
+      const width = this.canvasWidth
+      const height = this.canvasHeight
+      // 强制 viewport 重新计算（子类会同步更新 gl/gpu 视口）
+      this.canvasWidth = -1
+      this.canvasHeight = -1
+      this.viewport(width, height)
     }
   }
 
