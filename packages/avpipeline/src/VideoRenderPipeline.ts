@@ -676,6 +676,7 @@ export default class VideoRenderPipeline extends Pipeline {
         const diff = pts - masterTime
 
         if (diff <= 0) {
+          task.stats.videoRenderLate = static_cast<int32>(-diff)
           // 只渲染已到时间的最新一帧（同 ffplay/mpv）：下一帧也已到时间时，这一帧不会在屏幕上停留，直接丢弃
           // 原来在 worker 中从不丢帧，主线程按 100ms 隔帧丢；渲染慢于帧率时（例如全屏的大画布）视频会一直落后于音频
           // draw only the newest frame that is due (as ffplay/mpv do): when the next frame is due too, this one would never
@@ -752,6 +753,7 @@ export default class VideoRenderPipeline extends Pipeline {
           }
         }
         else {
+          task.stats.videoRenderLate = 0
           this.fakeSyncPts(task)
           task.loop.emptyTask()
         }

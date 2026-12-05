@@ -1,3 +1,4 @@
+/* Modified for StellaPlay (https://github.com/lunosat/libmedia), 2026-12; see CHANGES-stellaplay.md */
 #include "config.h"
 #include "wasmenv.h"
 #include "./logger/log.h"
@@ -161,5 +162,7 @@ EM_PORT_API(void) decoder_close() {
 EM_PORT_API(int) decoder_discard(enum AVDiscard discard) {
   if (dec_ctx) {
     dec_ctx->skip_frame = discard;
+    return 0;
   }
+  return -1;
 }

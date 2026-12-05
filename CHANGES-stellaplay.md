@@ -6,6 +6,28 @@ The WebAssembly decoders are FFmpeg builds configured with `--enable-gpl --enabl
 GPL-3.0-or-later; their source (FFmpeg from [zhaohappy/FFmpeg](https://github.com/zhaohappy/FFmpeg), branch
 `libmedia7.0`, plus the patches and scripts in this repository) is attached to every release.
 
+## 1.4.0-sp.3 (unreleased)
+
+### Decoding
+
+- **Automatic skipping of non-reference frames when decoding falls behind** (`VideoDecodePipeline`), like mpv's
+  `--framedrop=decoder`. The renderer writes how late its last frame was (`stats.videoRenderLate`); when that stays
+  above two frame intervals (at least 80 ms) for 300 ms, the decoder sets `skip_frame` to `AVDISCARD_NONREF` (B-frames
+  in MPEG-4 ASP/MPEG-2, `nal_ref_idc == 0` in H.264) and goes back to decoding every frame once it has been caught up
+  for 3 s (doubling, up to 30 s, if it is needed again soon). It never goes past NONREF, so reference frames are never
+  skipped and there are no artifacts. The playback-rate levels still apply (the higher of the two wins), it resets on
+  seek, and `stats.videoDecodeDiscard` / `videoAutoDiscardCount` report it.
+- **The old escalation is gone.** `StatsController` stepped `skip_frame` up every 5 s while the video was more than 1 s
+  behind (also when it was only waiting for the network), up to `AVDISCARD_NONKEY` — keyframes only, the picture frozen
+  for a whole GOP — and never stepped back, not even after a seek. `AVPlayer.onVideoDiscard` is now a no-op.
+- `decoder_discard` returns a value (it is declared `int`).
+- **More decoder threads** (`openSoftwareDecoder`). 720p–1080p MPEG-4/MPEG-2/H.264 at ≤30 fps got a single thread, and
+  the `framerate > 60` branch was unreachable. Now: 3 threads (4 for HEVC/VVC/AV1) from 720p, 4/6 above 60 fps, 2 from
+  360p, always leaving two cores for rendering, audio and the main thread. Threads only start when the page is
+  `crossOriginIsolated`.
+- **SIMD builds of `mpeg4`, `msmpeg4` and `mpeg2video`** (`mpeg4-simd.wasm`…): FFmpeg has no hand-written wasm SIMD for
+  them, but the SIMD build gets auto-vectorization, bulk memory, sign-ext and native atomics.
+
 ## 1.4.0-sp.2 (2026-12-05)
 
 ### Video

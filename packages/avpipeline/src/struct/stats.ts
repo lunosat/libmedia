@@ -6,6 +6,8 @@
  *
  * 此文件是 libmedia 的一部分
  * This file is part of libmedia.
+ *
+ * Modified for StellaPlay (https://github.com/lunosat/libmedia), 2026-12; see CHANGES-stellaplay.md
  * 
  * libmedia 是自由软件；您可以根据 GNU Lesser General Public License（GNU LGPL）3.1
  * 或任何其更新的版本条款重新分发或修改它
@@ -275,4 +277,20 @@ export default class Stats {
    * 下一个视频帧播放时间戳
    */
   videoNextTime: int64
+  /**
+   * 最近一帧（渲染或丢弃）落后于主时钟的毫秒数，渲染写、解码读（自动丢帧）
+   * how late (ms) the last rendered or dropped frame was behind the master clock; written by the renderer, read by the
+   * decoder for automatic frame skipping
+   */
+  videoRenderLate: int32
+  /**
+   * 解码器当前的 skip_frame（AVDiscard）
+   * the decoder's current skip_frame (AVDiscard)
+   */
+  videoDecodeDiscard: int32
+  /**
+   * 自动跳过非参考帧开启的次数
+   * how many times automatic skipping of non-reference frames turned on
+   */
+  videoAutoDiscardCount: int32
 }

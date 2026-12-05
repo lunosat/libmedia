@@ -4549,9 +4549,11 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
    * @hidden
    */
   public onVideoDiscard() {
-    if (this.status === AVPlayerStatus.PLAYED) {
-      this.VideoDecoderThread.setNextDiscard(this.taskId)
-    }
+    // 解码管线自己按渲染的落后时间跳过非参考帧（VideoDecodePipeline.updateAutoDiscard）；这里原来每 5 秒升一级直到
+    // 只解关键帧（画面冻结整个 GOP），而且永不回退
+    // the decode pipeline skips non-reference frames by itself from the renderer's lateness
+    // (VideoDecodePipeline.updateAutoDiscard); this used to step up every 5 s until only keyframes were decoded (the picture
+    // froze for a whole GOP) and never stepped back
   }
 
   /**

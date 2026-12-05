@@ -6,6 +6,8 @@
  *
  * 此文件是 libmedia 的一部分
  * This file is part of libmedia.
+ *
+ * Modified for StellaPlay (https://github.com/lunosat/libmedia), 2026-12; see CHANGES-stellaplay.md
  * 
  * libmedia 是自由软件；您可以根据 GNU Lesser General Public License（GNU LGPL）3.1
  * 或任何其更新的版本条款重新分发或修改它
@@ -147,7 +149,22 @@ type SelfTask = Omit<VideoDecodeTaskOptions, 'resource'> & {
   wasmDecoderOptions?: Data
   discard: AVDiscard
   playRate: double
+
+  // 自动丢帧（解码跟不上时跳过非参考帧）
+  // automatic frame skipping (skip non-reference frames while decoding falls behind)
+  appliedDiscard: AVDiscard
+  autoDiscard: boolean
+  autoLateSince: number
+  autoOkSince: number
+  autoHold: number
+  autoOffAt: number
 }
+
+// 自动丢帧：落后持续多久开启，赶上后最少/最多保持多久
+// automatic frame skipping: how long late before turning on, shortest/longest hold after catching up
+const AUTO_DISCARD_ENTER = 300
+const AUTO_DISCARD_HOLD_MIN = 3000
+const AUTO_DISCARD_HOLD_MAX = 30000
 
 export interface VideoDecodeTaskInfo {
   codecId: AVCodecID
@@ -280,6 +297,12 @@ export default class VideoDecodePipeline extends Pipeline {
       softwareDecoderOpened: false,
       discard: AVDiscard.AVDISCARD_DEFAULT,
       playRate: 1,
+      appliedDiscard: AVDiscard.AVDISCARD_DEFAULT,
+      autoDiscard: false,
+      autoLateSince: 0,
+      autoOkSince: 0,
+      autoHold: AUTO_DISCARD_HOLD_MIN,
+      autoOffAt: 0,
 
       avframePool,
       avpacketPool: new AVPacketPoolImpl(accessof(options.avpacketList), options.avpacketListMutex)
@@ -424,6 +447,9 @@ export default class VideoDecodePipeline extends Pipeline {
                     continue
                   }
                 }
+                if (task.targetDecoder === task.softwareDecoder) {
+                  this.updateAutoDiscard(task)
+                }
                 let ret = task.targetDecoder.decode(avpacket)
 
                 if (avpacket.flags & AVPacketFlags.AV_PKT_FLAG_KEY) {
@@ -545,54 +571,42 @@ export default class VideoDecodePipeline extends Pipeline {
       const parameters = task.parameters
       let threadCount = 1
 
+      // 只有页面 crossOriginIsolated（有 SharedArrayBuffer）时 wasm 解码器才会真的开线程（decode.c 里的 wasm_pthread_support）
+      // the wasm decoder only spawns threads when the page is crossOriginIsolated (wasm_pthread_support in decode.c)
       if (isWorker()) {
         let pixels = parameters.width * parameters.height
         let framerate = avQ2D(parameters.framerate)
-        if (pixels >= 1920 * 1080 && pixels <= 2048 * 1080) {
-          if (parameters.codecId === AVCodecID.AV_CODEC_ID_HEVC
-            || parameters.codecId === AVCodecID.AV_CODEC_ID_VVC
-            || parameters.codecId === AVCodecID.AV_CODEC_ID_AV1
-          ) {
-            threadCount = 2
-          }
-          if (framerate > 30) {
-            threadCount = 2
-            if (parameters.codecId === AVCodecID.AV_CODEC_ID_HEVC
-              || parameters.codecId === AVCodecID.AV_CODEC_ID_VVC
-              || parameters.codecId === AVCodecID.AV_CODEC_ID_AV1
-            ) {
-              threadCount = 4
-            }
-          }
-          else if (framerate > 60) {
-            threadCount = 4
-            if (parameters.codecId === AVCodecID.AV_CODEC_ID_HEVC
-              || parameters.codecId === AVCodecID.AV_CODEC_ID_VVC
-              || parameters.codecId === AVCodecID.AV_CODEC_ID_AV1
-            ) {
-              threadCount = 6
-            }
+        const heavy = parameters.codecId === AVCodecID.AV_CODEC_ID_HEVC
+          || parameters.codecId === AVCodecID.AV_CODEC_ID_VVC
+          || parameters.codecId === AVCodecID.AV_CODEC_ID_AV1
+        if (pixels >= 1280 * 720 && pixels <= 2048 * 1080) {
+          // 原来 1080p ≤30fps 的 MPEG-4/MPEG-2/H.264 只有 1 个线程（且 framerate > 60 的分支永远走不到）：
+          // 在慢一点的 CPU 上单线程解码 1080p Xvid 跟不上
+          // it used to give 1080p ≤30 fps MPEG-4/MPEG-2/H.264 a single thread (and the framerate > 60 branch was unreachable):
+          // on a slower CPU one thread cannot decode 1080p Xvid in real time
+          threadCount = heavy ? 4 : 3
+          if (framerate > 60) {
+            threadCount = heavy ? 6 : 4
           }
         }
         else if (pixels > 2048 * 1080 && pixels <= 3840 * 2160) {
           threadCount = 4
-          if (parameters.codecId === AVCodecID.AV_CODEC_ID_HEVC
-            || parameters.codecId === AVCodecID.AV_CODEC_ID_VVC
-            || parameters.codecId === AVCodecID.AV_CODEC_ID_AV1
-          ) {
+          if (heavy) {
             threadCount = browser.chrome ? 6 : 8
           }
         }
         else if (pixels > 3840 * 2160) {
           threadCount = 6
-          if (parameters.codecId === AVCodecID.AV_CODEC_ID_HEVC
-            || parameters.codecId === AVCodecID.AV_CODEC_ID_VVC
-            || parameters.codecId === AVCodecID.AV_CODEC_ID_AV1
-          ) {
+          if (heavy) {
             threadCount = 8
           }
         }
-        threadCount = Math.min(threadCount, navigator.hardwareConcurrency)
+        else if (pixels >= 640 * 360) {
+          threadCount = 2
+        }
+        // 留出渲染、音频和主线程的核心
+        // leave cores for rendering, audio and the main thread
+        threadCount = Math.max(1, Math.min(threadCount, (navigator.hardwareConcurrency || 2) - 2))
       }
 
       logger.debug(`open software(${task.softwareDecoder instanceof WebVideoDecoder ? 'webcodecs' : 'wasm'}) decoder`)
@@ -815,6 +829,8 @@ export default class VideoDecodePipeline extends Pipeline {
         }
       }
       task.softwareDecoder.setSkipFrameDiscard(discard)
+      task.appliedDiscard = discard
+      task.stats.videoDecodeDiscard = discard
       if (task.playRate < rate) {
         task.discard = discard
       }
@@ -822,6 +838,67 @@ export default class VideoDecodePipeline extends Pipeline {
         task.discard = Math.max(task.discard, discard)
       }
       task.playRate = rate
+    }
+  }
+
+  /**
+   * 解码慢于实时（渲染报告的帧落后时间持续超过两帧）时跳过非参考帧（B 帧），像 mpv 的 --framedrop=decoder；
+   * 赶上后保持一段时间再恢复，反复开启时保持时间加倍。自动级别最多到 NONREF：参考帧从不跳过，所以没有花屏。
+   *
+   * When decoding is slower than real time (the renderer reports frames more than two intervals late for a while), skip
+   * non-reference frames (B-frames), like mpv's --framedrop=decoder; once caught up, keep it for a while before going back,
+   * doubling that hold when it turns on again soon. The automatic level never goes past NONREF: reference frames are never
+   * skipped, so there are no artifacts.
+   */
+  private updateAutoDiscard(task: SelfTask) {
+    const now = getTimestamp()
+    const fps = avQ2D(task.parameters.framerate) || task.stats.videoEncodeFramerate || 25
+    const interval = 1000 / Math.min(Math.max(fps, 10), 120)
+    const late = task.stats.videoRenderLate
+
+    if (!task.autoDiscard) {
+      if (late > Math.max(2 * interval, 80)) {
+        if (!task.autoLateSince) {
+          task.autoLateSince = now
+        }
+        else if (now - task.autoLateSince >= AUTO_DISCARD_ENTER) {
+          task.autoDiscard = true
+          task.autoOkSince = 0
+          // 关闭后很快又需要：保持时间加倍
+          // needed again soon after turning off: double the hold
+          task.autoHold = (task.autoOffAt && now - task.autoOffAt < 2 * task.autoHold)
+            ? Math.min(task.autoHold * 2, AUTO_DISCARD_HOLD_MAX)
+            : AUTO_DISCARD_HOLD_MIN
+          task.stats.videoAutoDiscardCount++
+          logger.info(`video decoder behind (${late}ms late), skipping non-reference frames, hold ${task.autoHold}ms, taskId: ${task.taskId}`)
+        }
+      }
+      else {
+        task.autoLateSince = 0
+      }
+    }
+    else {
+      if (late < interval) {
+        if (!task.autoOkSince) {
+          task.autoOkSince = now
+        }
+        else if (now - task.autoOkSince >= task.autoHold) {
+          task.autoDiscard = false
+          task.autoLateSince = 0
+          task.autoOffAt = now
+          logger.info(`video decoder caught up, decoding every frame again, taskId: ${task.taskId}`)
+        }
+      }
+      else {
+        task.autoOkSince = 0
+      }
+    }
+
+    const discard = Math.max(task.discard, task.autoDiscard ? AVDiscard.AVDISCARD_NONREF : AVDiscard.AVDISCARD_DEFAULT) as AVDiscard
+    if (discard !== task.appliedDiscard) {
+      task.softwareDecoder.setSkipFrameDiscard(discard)
+      task.appliedDiscard = discard
+      task.stats.videoDecodeDiscard = discard
     }
   }
 
@@ -880,6 +957,9 @@ export default class VideoDecodePipeline extends Pipeline {
       task.needKeyFrame = true
       task.inputEnd = false
       task.lastDecodeTimestamp = getTimestamp()
+      task.autoLateSince = 0
+      task.autoOkSince = 0
+      task.stats.videoRenderLate = 0
 
       logger.info(`reset video decoder, taskId: ${task.taskId}`)
     }

@@ -49,6 +49,11 @@ jobs:
         include:
           - { name: h264, simd: 1 }
           - { name: hevc, simd: 1 }
+          # Xvid/DivX/MPEG-2: no hand-written wasm SIMD in FFmpeg, but the simd build gets auto-vectorization,
+          # bulk memory, sign-ext and native atomics (threads), and every browser with SharedArrayBuffer has SIMD
+          - { name: mpeg4, simd: 1 }
+          - { name: msmpeg4, simd: 1 }
+          - { name: mpeg2video, simd: 1 }
     steps:
       - uses: actions/checkout@v4
         with: { submodules: true }
