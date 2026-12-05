@@ -164,6 +164,9 @@ type SelfTask = VideoRenderTaskOptions & {
 
   adjust: AdjustStatus
   adjustDiff: int64
+  // 小误差（精确时钟）按每 100ms 最多 10ms 平滑修正（±10% 速度），不跳帧
+  // small errors (precise clock) are slewed at most 10 ms per 100 ms (±10% speed), so no frame is skipped or repeated
+  adjustFine: boolean
 
   firstRendered: boolean
   canvasUpdated: boolean
@@ -217,6 +220,7 @@ export default class VideoRenderPipeline extends Pipeline {
       currentPTS: NOPTS_VALUE_BIGINT,
       adjust: AdjustStatus.None,
       adjustDiff: 0n,
+      adjustFine: false,
       lastAdjustTimestamp: 0n,
       lastMasterPts: NOPTS_VALUE_BIGINT,
       masterTimer: new MasterTimer(),
@@ -251,9 +255,11 @@ export default class VideoRenderPipeline extends Pipeline {
           const targetMaster = request.params.pts
           const currentMaster = task.masterTimer.getMasterTime()
           const diff = Math.abs(Number(targetMaster - currentMaster))
-          // 精确时钟（AVPlayer.getAudioClock，每 200ms）用 15ms 死区；音频管线的估计值仍用 100ms
-          // the precise clock (AVPlayer.getAudioClock, every 200 ms) gets a 15 ms dead zone; the pipeline's estimate keeps 100 ms
-          if (diff > (request.params.precise ? 15 : 100) && task.currentPTS > 0n) {
+          // 精确时钟（AVPlayer.getAudioClock，每 200ms）用 20ms 死区，100ms 以内平滑修正；音频管线的估计值仍用 100ms
+          // the precise clock (AVPlayer.getAudioClock, every 200 ms) gets a 20 ms dead zone and slews errors up to 100 ms;
+          // the pipeline's estimate keeps the 100 ms dead zone and the faster steps
+          task.adjustFine = !!request.params.precise && diff <= 100
+          if (diff > (request.params.precise ? 20 : 100) && task.currentPTS > 0n) {
             if (targetMaster > currentMaster) {
               task.adjust = AdjustStatus.Accelerate
               logger.debug(`video render sync master time accelerate, targetMaster: ${targetMaster}, currentMaster: ${currentMaster}, diff: ${diff}, taskId: ${task.taskId}`)
@@ -637,7 +643,7 @@ export default class VideoRenderPipeline extends Pipeline {
           }
           else {
             if (static_cast<int64>(getTimestamp()) - task.lastAdjustTimestamp >= 100n) {
-              const add = bigint.min(task.adjustDiff, 100n)
+              const add = bigint.min(task.adjustDiff, task.adjustFine ? 10n : 100n)
 
               task.masterTimer.setMasterTime(task.masterTimer.getMasterTime() + add)
               task.adjustDiff -= add
@@ -654,8 +660,8 @@ export default class VideoRenderPipeline extends Pipeline {
             task.lastAdjustTimestamp = 0n
           }
           else {
-            if (static_cast<int64>(getTimestamp()) - task.lastAdjustTimestamp >= 300n) {
-              const sub = bigint.min(task.adjustDiff, 50n)
+            if (static_cast<int64>(getTimestamp()) - task.lastAdjustTimestamp >= (task.adjustFine ? 100n : 300n)) {
+              const sub = bigint.min(task.adjustDiff, task.adjustFine ? 10n : 50n)
 
               task.masterTimer.setMasterTime(task.masterTimer.getMasterTime() - sub)
               task.adjustDiff -= sub

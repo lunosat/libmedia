@@ -16,7 +16,9 @@ GPL-3.0-or-later; their source (FFmpeg from [zhaohappy/FFmpeg](https://github.co
   white-frame/click markers: in Firefox at 1920×804 the picture was 110–150 ms behind the sound (the clock drifted up
   to the dead zone); in Chrome ~25 ms. Now, while audio plays with video, the player sends `getAudioClock()` (media
   time at the speakers, from the AudioWorklet anchors and `getOutputTimestamp`) every 200 ms and the renderer corrects
-  past 15 ms; the pipeline's estimate is only used when that clock is unavailable. It also accounts for large output
+  past 20 ms by slewing its clock at most 10 ms per 100 ms (±10% speed: frames come a few ms early or late, none is
+  skipped or repeated by the correction); errors over 100 ms (after a stall) keep the faster steps. The pipeline's
+  estimate is only used when that clock is unavailable. It also accounts for large output
   latencies (Bluetooth), which the estimate ignored.
 
 ## 1.4.0-sp.3 (2026-12-05)
