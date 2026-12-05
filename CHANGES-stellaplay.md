@@ -6,6 +6,19 @@ The WebAssembly decoders are FFmpeg builds configured with `--enable-gpl --enabl
 GPL-3.0-or-later; their source (FFmpeg from [zhaohappy/FFmpeg](https://github.com/zhaohappy/FFmpeg), branch
 `libmedia7.0`, plus the patches and scripts in this repository) is attached to every release.
 
+## 1.4.0-sp.4 (unreleased)
+
+### Audio/video sync
+
+- **The video follows the precise audio clock** (`Controller.setPreciseAudioClock`, `VideoRenderPipeline` `syncPts`).
+  The renderer keeps its own master clock, which the audio pipeline corrected once a second with an estimate (pts
+  minus a guessed latency, without the output latency) and only when it was more than 100 ms off. Measured with
+  white-frame/click markers: in Firefox at 1920×804 the picture was 110–150 ms behind the sound (the clock drifted up
+  to the dead zone); in Chrome ~25 ms. Now, while audio plays with video, the player sends `getAudioClock()` (media
+  time at the speakers, from the AudioWorklet anchors and `getOutputTimestamp`) every 200 ms and the renderer corrects
+  past 15 ms; the pipeline's estimate is only used when that clock is unavailable. It also accounts for large output
+  latencies (Bluetooth), which the estimate ignored.
+
 ## 1.4.0-sp.3 (2026-12-05)
 
 Measured with a 1080p Xvid (B-frames, 23.976 fps) in headless Chrome (real GPU) and Firefox:

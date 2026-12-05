@@ -6,6 +6,8 @@
  *
  * 此文件是 libmedia 的一部分
  * This file is part of libmedia.
+ *
+ * Modified for StellaPlay (https://github.com/lunosat/libmedia), 2026-12; see CHANGES-stellaplay.md
  * 
  * libmedia 是自由软件；您可以根据 GNU Lesser General Public License（GNU LGPL）3.1
  * 或任何其更新的版本条款重新分发或修改它
@@ -73,6 +75,11 @@ export default class Controller {
   private timeUpdateListenType: AVMediaType
   private enableAudioVideoSync: boolean
 
+  // 精确音频时钟（扬声器处正在播放的媒体时间，毫秒；不可用时为 NaN），每 200ms 同步给视频渲染
+  // precise audio clock (media time at the speakers, ms; NaN when unavailable), sent to the video renderer every 200 ms
+  private preciseAudioClock: () => number
+  private preciseSyncTimer: ReturnType<typeof setInterval>
+
   constructor(observer: ControllerObserver, enableWorker: boolean) {
     this.observer = observer
     this.videoRenderControlChannel = createMessageChannel(enableWorker)
@@ -111,7 +118,9 @@ export default class Controller {
     this.audioRenderControlIPCPort.on(NOTIFY, (request: RpcMessage) => {
       switch (request.method) {
         case 'syncPts':
-          if (this.enableAudioVideoSync) {
+          // the audio pipeline's value is an estimate (pts minus a guessed latency, without the output latency); when the
+          // precise clock is running the renderer follows that one instead
+          if (this.enableAudioVideoSync && !this.hasPreciseAudioClock()) {
             this.videoRenderControlIPCPort.notify('syncPts', request.params)
           }
           if (this.timeUpdateListenType === AVMediaType.AVMEDIA_TYPE_AUDIO) {
@@ -193,7 +202,44 @@ export default class Controller {
     this.enableAudioVideoSync = enable
   }
 
+  private hasPreciseAudioClock() {
+    if (!this.preciseAudioClock) {
+      return false
+    }
+    const time = this.preciseAudioClock()
+    return time === time
+  }
+
+  /**
+   * 让视频跟随精确的音频时钟（AVPlayer.getAudioClock），而不是音频管线每秒一次的估计
+   * Make the video follow the precise audio clock (AVPlayer.getAudioClock) instead of the audio pipeline's once-a-second
+   * estimate, which ignores the output latency and lets the video clock drift up to its 100 ms dead zone (measured
+   * ~120–150 ms behind the audio in Firefox at 1080p).
+   */
+  public setPreciseAudioClock(clock: () => number) {
+    this.preciseAudioClock = clock
+    if (this.preciseSyncTimer) {
+      clearInterval(this.preciseSyncTimer)
+    }
+    this.preciseSyncTimer = setInterval(() => {
+      if (!this.enableAudioVideoSync) {
+        return
+      }
+      const time = this.preciseAudioClock()
+      if (time === time && time >= 0) {
+        this.videoRenderControlIPCPort.notify('syncPts', {
+          pts: BigInt(Math.round(time)),
+          precise: true
+        })
+      }
+    }, 200)
+  }
+
   public destroy() {
+    if (this.preciseSyncTimer) {
+      clearInterval(this.preciseSyncTimer)
+      this.preciseSyncTimer = null
+    }
     if (this.videoRenderControlIPCPort) {
       this.videoRenderControlIPCPort.destroy()
     }

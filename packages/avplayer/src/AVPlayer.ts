@@ -1645,6 +1645,19 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
     }
 
     this.controller = new Controller(this, this.options.enableWorker)
+    this.controller.setPreciseAudioClock(() => {
+      // only while audio is really playing with a video to follow (the anchors come from the audio source node)
+      if (this.status !== AVPlayerStatus.PLAYED
+        || this.useMSE
+        || this.audioEnded
+        || !this.audioSourceNode
+        || !this.selectedVideoStream
+        || !this.audioClockAnchors.length
+      ) {
+        return NaN
+      }
+      return this.getAudioClock()
+    })
     this.ioloader2DemuxerChannel = createMessageChannel(this.options.enableWorker)
 
     memset(addressof(this.GlobalData.stats), 0, sizeof(Stats))

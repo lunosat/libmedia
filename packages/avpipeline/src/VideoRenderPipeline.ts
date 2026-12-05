@@ -251,7 +251,9 @@ export default class VideoRenderPipeline extends Pipeline {
           const targetMaster = request.params.pts
           const currentMaster = task.masterTimer.getMasterTime()
           const diff = Math.abs(Number(targetMaster - currentMaster))
-          if (diff > 100 && task.currentPTS > 0n) {
+          // 精确时钟（AVPlayer.getAudioClock，每 200ms）用 15ms 死区；音频管线的估计值仍用 100ms
+          // the precise clock (AVPlayer.getAudioClock, every 200 ms) gets a 15 ms dead zone; the pipeline's estimate keeps 100 ms
+          if (diff > (request.params.precise ? 15 : 100) && task.currentPTS > 0n) {
             if (targetMaster > currentMaster) {
               task.adjust = AdjustStatus.Accelerate
               logger.debug(`video render sync master time accelerate, targetMaster: ${targetMaster}, currentMaster: ${currentMaster}, diff: ${diff}, taskId: ${task.taskId}`)
