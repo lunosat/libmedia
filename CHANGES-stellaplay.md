@@ -6,7 +6,14 @@ The WebAssembly decoders are FFmpeg builds configured with `--enable-gpl --enabl
 GPL-3.0-or-later; their source (FFmpeg from [zhaohappy/FFmpeg](https://github.com/zhaohappy/FFmpeg), branch
 `libmedia7.0`, plus the patches and scripts in this repository) is attached to every release.
 
-## 1.4.0-sp.3 (unreleased)
+## 1.4.0-sp.3 (2026-12-05)
+
+Measured with a 1080p Xvid (B-frames, 23.976 fps) in headless Chrome (real GPU) and Firefox:
+- With threads (`crossOriginIsolated` page), the decoder work is split over two threads (23% + 23% of an efficiency
+  core instead of 49% on one), so a core twice as slow still keeps up. In Firefox, where decoding and rendering share
+  one worker without threads, playback went from ~12 fps (video falling further behind) to 24 fps.
+- Under CPU contention the automatic skip turned on and kept the delay bounded.
+- The SIMD builds of mpeg4/mpeg2 cost the same CPU as the plain ones (±1%); they matter for native atomics.
 
 ### Decoding
 
