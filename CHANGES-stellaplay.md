@@ -10,12 +10,14 @@ GPL-3.0-or-later; their source (FFmpeg from [zhaohappy/FFmpeg](https://github.co
 
 ### Video
 
-- **The video no longer falls behind the audio when rendering is slow** (`VideoRenderPipeline`). On the main thread
-  libmedia already skips late frames, but in a worker it rendered every frame however late: with a render slower
-  than the frame rate the video fell further behind each second (measured: 23 fps for a 24 fps film in fullscreen on a
-  3440×1440 screen, 0.5 s → 3.9 s behind in a minute) and only caught up after leaving fullscreen. Now a frame up to
-  100 ms late is always rendered, a later one every other frame, and in a worker a frame more than 400 ms late is
-  dropped until the video catches up (`videoFrameDropCount` counts them).
+- **The video no longer falls behind the audio when rendering is slow** (`VideoRenderPipeline`). In a worker
+  libmedia rendered every frame however late (on the main thread it drew every other frame past 100 ms): with a
+  render slower than the frame rate the video fell further behind each second (measured: 23 fps for a 24 fps film in
+  fullscreen on a 3440×1440 screen, 0.5 s → 3.9 s behind in a minute) and only caught up after leaving fullscreen.
+  It now draws only the newest frame that is due, as ffplay and mpv do: a frame whose successor is already due is
+  dropped (`videoFrameDropCount`). When the successor is not decoded yet but is due by the frame interval, the
+  renderer waits for it, up to one frame interval, instead of drawing a stale frame; if decoding itself falls
+  behind, it draws the frame at hand.
 - **The canvas is no larger than the video** (`ImageRender.setDevicePixelRatio`). The canvas was
   `container × devicePixelRatio`, several times the video's pixels in fullscreen on a large or HiDPI screen, so every
   frame cost more and looked the same (the browser scales it up). The render now uses

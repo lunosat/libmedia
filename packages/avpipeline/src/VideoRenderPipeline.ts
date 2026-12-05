@@ -672,22 +672,44 @@ export default class VideoRenderPipeline extends Pipeline {
           }
         }
 
-        const diff = pts - task.masterTimer.getMasterTime()
+        const masterTime = task.masterTimer.getMasterTime()
+        const diff = pts - masterTime
 
         if (diff <= 0) {
-          // 太晚的帧跳过渲染
+          // 只渲染已到时间的最新一帧（同 ffplay/mpv）：下一帧也已到时间时，这一帧不会在屏幕上停留，直接丢弃
+          // 原来在 worker 中从不丢帧，主线程按 100ms 隔帧丢；渲染慢于帧率时（例如全屏的大画布）视频会一直落后于音频
+          // draw only the newest frame that is due (as ffplay/mpv do): when the next frame is due too, this one would never
+          // stay on screen, so it is dropped. It used to never drop in a worker (and every other frame past 100 ms on the
+          // main thread), so a render slower than the frame rate (a big fullscreen canvas) left the video behind the audio
+          let superseded = false
+          if (task.frontBuffered && task.frontFrame && !is.number(task.frontFrame)) {
+            superseded = this.framePts(task.frontFrame) <= masterTime
+          }
+          else if (!task.ended
+            && task.currentPTS !== NOPTS_VALUE_BIGINT
+            && pts > task.currentPTS
+            && pts + (pts - task.currentPTS) <= masterTime
+            && pts + 2n * (pts - task.currentPTS) > masterTime
+          ) {
+            // 下一帧还没解码出来，但按帧间隔它已经到时间了：等它（最多一帧间隔）再决定，而不是画一帧已经过时的画面；
+            // 解码本身跟不上时（等了一帧还没有）就画手上这一帧
+            // the next frame is not decoded yet but by the frame interval it is already due: wait for it (up to one frame
+            // interval) and decide then, instead of drawing a stale frame; when decoding itself falls behind (still nothing
+            // after a frame interval) draw the frame at hand
+            task.loop.emptyTask()
+            return
+          }
           if (task.renderRedyed
             && !task.skipRender
-            // 落后不到 100ms 每帧都渲染；更晚时隔帧渲染；在 worker 中落后超过 400ms 的帧全部丢弃直到追上
-            // (原来 worker 中从不丢帧：渲染跟不上时视频会一直落后于音频，比如全屏的大画布)
-            // up to 100ms late render every frame, later every other frame; in a worker drop every frame later than 400ms
-            // until it catches up (it used to never drop in a worker, so a render slower than the frame rate, e.g. a big
-            // fullscreen canvas, left the video behind the audio for good)
-            && ((-diff < 100n) || ((task.renderFrameCount & 0x01n) && (!inWorker || -diff < 400n)))
+            && !superseded
           ) {
             task.render.render(task.backFrame, (task.backFrame as AlphaVideoFrame).alpha)
-            if (task.render.getVideoWidth() !== task.fitVideoWidth || task.render.getVideoHeight() !== task.fitVideoHeight) {
-              this.fitPixelRatio(task)
+            if ((task.render.getVideoWidth() !== task.fitVideoWidth || task.render.getVideoHeight() !== task.fitVideoHeight)
+              && this.fitPixelRatio(task)
+            ) {
+              // 改变画布尺寸会清空画布，重画这一帧
+              // resizing the canvas clears it: draw the frame again
+              task.render.render(task.backFrame, (task.backFrame as AlphaVideoFrame).alpha)
             }
             task.stats.videoFrameRenderCount++
             if (task.lastRenderTimestamp) {
@@ -939,6 +961,12 @@ export default class VideoRenderPipeline extends Pipeline {
     }
   }
 
+  private framePts(frame: pointer<AVFrameRef> | VideoFrame | AlphaVideoFrame) {
+    return isPointer(frame)
+      ? avRescaleQ2(frame.pts, addressof(frame.timeBase), AV_MILLI_TIME_BASE_Q)
+      : avRescaleQ(static_cast<int64>(frame.timestamp as uint32), AV_TIME_BASE_Q, AV_MILLI_TIME_BASE_Q)
+  }
+
   /**
    * 画布像素不超过视频像素：全屏时 container * devicePixelRatio 可能是视频的数倍，每帧都更贵却不更清晰
    * keep the canvas no larger than the video: in fullscreen container * devicePixelRatio can be several times the video,
@@ -947,14 +975,14 @@ export default class VideoRenderPipeline extends Pipeline {
   private fitPixelRatio(task: SelfTask) {
     const render = task.render
     if (!render) {
-      return
+      return false
     }
     let videoWidth = render.getVideoWidth()
     let videoHeight = render.getVideoHeight()
     task.fitVideoWidth = videoWidth
     task.fitVideoHeight = videoHeight
     if (!videoWidth || !videoHeight || !task.viewportWidth || !task.viewportHeight || !task.devicePixelRatio) {
-      return
+      return false
     }
     if (task.sar > 0) {
       videoWidth *= task.sar
@@ -971,7 +999,9 @@ export default class VideoRenderPipeline extends Pipeline {
     if (Math.abs(ratio - render.getDevicePixelRatio()) > 0.01) {
       logger.info(`video render pixel ratio ${render.getDevicePixelRatio()} -> ${ratio}, video ${videoWidth}x${videoHeight}, viewport ${task.viewportWidth}x${task.viewportHeight}, taskId: ${task.taskId}`)
       render.setDevicePixelRatio(ratio)
+      return true
     }
+    return false
   }
 
   public async resize(taskId: string, width: int32, height: int32) {
