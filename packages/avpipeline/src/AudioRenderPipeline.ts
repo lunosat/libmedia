@@ -611,7 +611,7 @@ export default class AudioRenderPipeline extends Pipeline {
 
           if (diff > MASTER_SYNC_THRESHOLD && !task.audioMasterForce) {
             memset(pcmBuffer.data[0], 0, pcmBuffer.maxnbSamples * reinterpret_cast<int32>(sizeof(float)) * pcmBuffer.channels)
-            rightIPCPort.reply(request, 0)
+            rightIPCPort.reply(request, request.params.withPts ? { ret: 0, pts: NaN } : 0)
             this.fakeSyncPts(task)
             break
           }
@@ -620,7 +620,14 @@ export default class AudioRenderPipeline extends Pipeline {
           }
 
           const ret = await receiveToPCMBuffer(pcmBuffer)
-          rightIPCPort.reply(request, ret)
+          if (request.params.withPts) {
+            // media time (ms) of the first sample of this buffer, as for pullBuffer: the threads worklet reads the PCM
+            // from shared memory and reports the clock like the other one
+            rightIPCPort.reply(request, { ret, pts: ret < 0 ? NaN : this.getBufferStartPts(task, pcmBuffer.nbSamples) })
+          }
+          else {
+            rightIPCPort.reply(request, ret)
+          }
           break
         }
 

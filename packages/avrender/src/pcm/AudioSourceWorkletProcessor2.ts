@@ -6,6 +6,8 @@
  *
  * 此文件是 libmedia 的一部分
  * This file is part of libmedia.
+ *
+ * Modified for StellaPlay (https://github.com/lunosat/libmedia), 2026-12; see CHANGES-stellaplay.md
  * 
  * libmedia 是自由软件；您可以根据 GNU Lesser General Public License（GNU LGPL）3.1
  * 或任何其更新的版本条款重新分发或修改它
@@ -65,6 +67,10 @@ export default class AudioSourceWorkletProcessor2 extends AudioWorkletProcessorB
   private afterPullResolve: () => void
   private lastStutterTimestamp: number
 
+  // media time (ms) of the first sample of each buffer, for the player's audio clock (NaN when unknown)
+  private frontPts: number
+  private backPts: number
+
   constructor() {
     super()
     this.ended = false
@@ -104,18 +110,14 @@ export default class AudioSourceWorkletProcessor2 extends AudioWorkletProcessorB
           const frontBuffer = this.allocBuffer()
           const backBuffer = this.allocBuffer()
 
-          let ret = await this.pullIPC.request<number>('pull', {
-            buffer: backBuffer
-          })
+          let ret = await this.pullInto(backBuffer, true)
           if (ret < 0) {
             this.ended = true
             this.frontBuffered = false
             this.backBufferOffset === BUFFER_LENGTH
           }
           else {
-            ret = await this.pullIPC.request<number>('pull', {
-              buffer: frontBuffer
-            })
+            ret = await this.pullInto(frontBuffer, false)
             if (ret < 0) {
               this.ended = true
               this.frontBuffered = false
@@ -148,18 +150,14 @@ export default class AudioSourceWorkletProcessor2 extends AudioWorkletProcessorB
           const frontBuffer = this.backBuffer ? this.backBuffer : this.allocBuffer()
           const backBuffer = this.frontBuffer ? this.frontBuffer : this.allocBuffer()
 
-          let ret = await this.pullIPC.request<number>('pull', {
-            buffer: backBuffer
-          })
+          let ret = await this.pullInto(backBuffer, true)
           if (ret < 0) {
             this.ended = true
             this.frontBuffered = false
             this.backBufferOffset = BUFFER_LENGTH
           }
           else {
-            ret = await this.pullIPC.request<number>('pull', {
-              buffer: frontBuffer
-            })
+            ret = await this.pullInto(frontBuffer, false)
             if (ret < 0) {
               this.ended = true
               this.frontBuffered = false
@@ -209,6 +207,7 @@ export default class AudioSourceWorkletProcessor2 extends AudioWorkletProcessorB
         case 'unpause': {
           this.pause = false
           this.ipcPort.reply(request)
+          this.notifyClock()
           break
         }
       }
@@ -236,10 +235,49 @@ export default class AudioSourceWorkletProcessor2 extends AudioWorkletProcessorB
     avFree(buffer)
   }
 
-  private async pull() {
-    const ret = await this.pullIPC.request<number>('pull', {
-      buffer: this.frontBuffer
+  /**
+   * Fills buffer from the renderer and keeps the media time of its first sample (back or front slot).
+   */
+  private async pullInto(buffer: pointer<AVPCMBuffer>, back: boolean) {
+    const result = await this.pullIPC.request<number | { ret: number, pts: number }>('pull', {
+      buffer,
+      withPts: true
     })
+    let ret: number
+    let pts = NaN
+    if (typeof result === 'number') {
+      ret = result
+    }
+    else {
+      ret = result.ret
+      pts = result.pts
+    }
+    if (back) {
+      this.backPts = pts
+    }
+    else {
+      this.frontPts = pts
+    }
+    return ret
+  }
+
+  /**
+   * Tells the node which media time is playing now: the buffer in play started at backPts, and backBufferOffset
+   * quanta of it are already out. currentTime is the context time of the quantum being rendered.
+   */
+  private notifyClock() {
+    if (this.backBuffer && this.backPts === this.backPts) {
+      this.ipcPort.notify('clock', {
+        pts: this.backPts,
+        time: currentTime,
+        offset: this.backBufferOffset * 128,
+        length: BUFFER_LENGTH * 128
+      })
+    }
+  }
+
+  private async pull() {
+    const ret = await this.pullInto(this.frontBuffer, false)
     if (ret < 0) {
       this.ended = true
     }
@@ -254,6 +292,8 @@ export default class AudioSourceWorkletProcessor2 extends AudioWorkletProcessorB
       this.backBuffer = this.frontBuffer
       this.frontBuffer = backBuffer
       this.backBufferOffset = 0
+      this.backPts = this.frontPts
+      this.frontPts = NaN
     }
     else {
       return false
@@ -305,6 +345,9 @@ export default class AudioSourceWorkletProcessor2 extends AudioWorkletProcessorB
           ),
           0
         )
+      }
+      if (this.backBufferOffset === 0) {
+        this.notifyClock()
       }
       this.backBufferOffset++
 

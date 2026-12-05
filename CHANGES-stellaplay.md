@@ -25,6 +25,10 @@ GPL-3.0-or-later; their source (FFmpeg from [zhaohappy/FFmpeg](https://github.co
   the `framerate > 60` branch was unreachable. Now: 3 threads (4 for HEVC/VVC/AV1) from 720p, 4/6 above 60 fps, 2 from
   360p, always leaving two cores for rendering, audio and the main thread. Threads only start when the page is
   `crossOriginIsolated`.
+- **`getAudioClock()` works with threads** (`AudioSourceWorkletProcessor2`, `AudioRenderPipeline` `pull`). The
+  threads worklet reads the PCM from shared memory and never reported which media time it was playing, so on a
+  `crossOriginIsolated` page the fine audio clock was always NaN. `pull` now takes `withPts` and answers
+  `{ ret, pts }`, and the processor reports the clock at the start of each buffer like the other one.
 - **SIMD builds of `mpeg4`, `msmpeg4` and `mpeg2video`** (`mpeg4-simd.wasm`…): FFmpeg has no hand-written wasm SIMD for
   them, but the SIMD build gets auto-vectorization, bulk memory, sign-ext and native atomics.
 
