@@ -112,7 +112,7 @@ const MAX_UNSYNCED = 16 * 1024
 
 export default class MpegAudioFramer {
 
-  private buf = new Uint8Array(0)
+  private buf: Uint8Array<ArrayBufferLike> = new Uint8Array(0)
   /** byte clock: dts of buf[0] */
   private bufDts = 0n
   /** position in the file of the chunk that holds buf[0] (approximate, for the packet's pos) */
