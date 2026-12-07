@@ -113,14 +113,15 @@ const MAX_UNSYNCED = 16 * 1024
 export default class MpegAudioFramer {
 
   private buf: Uint8Array<ArrayBufferLike> = new Uint8Array(0)
-  /** byte clock: dts of buf[0] */
-  private bufDts = 0n
-  /** position in the file of the chunk that holds buf[0] (approximate, for the packet's pos) */
-  private bufPos = -1n
+  /**
+   * The chunks the buffered bytes came from: offset of the chunk's first byte in buf (negative once its start was
+   * consumed), its dts and its position in the file
+   */
+  private chunks: { start: number, dts: bigint, pos: bigint }[] = []
   private synced = false
   private last: MpegAudioHeader | null = null
 
-  /** sample clock: dts of the sync point and samples emitted since */
+  /** sample clock: dts of the last frame that started a chunk, and samples emitted since */
   private anchorDts = 0n
   private anchorSamples = 0
   private anchored = false
@@ -132,6 +133,7 @@ export default class MpegAudioFramer {
 
   public reset() {
     this.buf = new Uint8Array(0)
+    this.chunks = []
     this.synced = false
     this.last = null
     this.anchored = false
@@ -146,18 +148,28 @@ export default class MpegAudioFramer {
     return a.version === b.version && a.layer === b.layer && a.sampleRate === b.sampleRate
   }
 
+  /** The chunk that holds byte `i` of the buffer. */
+  private chunkAt(i: number) {
+    let chunk = this.chunks[0]
+    for (const c of this.chunks) {
+      if (c.start > i) {
+        break
+      }
+      chunk = c
+    }
+    return chunk
+  }
+
   /** Adds a chunk (its bytes, dts in the stream time base and file position) and returns the whole frames ready. */
   public push(data: Uint8Array, dts: bigint, pos: bigint): MpegAudioFrame[] {
-    if (this.buf.length && this.byteClock && dts !== this.bufDts + BigInt(this.buf.length)) {
+    const tail = this.chunks[this.chunks.length - 1]
+    if (this.buf.length && this.byteClock && dts !== tail.dts + BigInt(this.buf.length - tail.start)) {
       // not the continuation of what is buffered (seek, missing chunk): start over from this chunk
       this.reset()
     }
-    let chunkStartsFrame = false
+    this.chunks.push({ start: this.buf.length, dts, pos })
     if (!this.buf.length) {
-      this.bufDts = dts
-      this.bufPos = pos
       this.buf = data
-      chunkStartsFrame = true
     }
     else {
       const joined = new Uint8Array(this.buf.length + data.length)
@@ -177,7 +189,7 @@ export default class MpegAudioFramer {
         continue
       }
       if (!this.synced) {
-        // a frame start is only trusted when the next header follows it (or it is all there is)
+        // a frame start is only trusted when the next header follows it
         if (i + h.length + 4 > buf.length) {
           break
         }
@@ -191,16 +203,17 @@ export default class MpegAudioFramer {
       if (i + h.length > buf.length) {
         break
       }
+      const chunk = this.chunkAt(i)
       let frameDts: bigint
       let duration: bigint
       if (this.byteClock) {
-        frameDts = this.bufDts + BigInt(i)
+        frameDts = chunk.dts + BigInt(i - chunk.start)
         duration = BigInt(h.length)
       }
       else {
-        // a chunk that starts on a frame carries that frame's dts; the frames after it count samples from there
-        if (i === 0 && chunkStartsFrame || !this.anchored) {
-          this.anchorDts = dts
+        // a frame that starts a chunk carries the chunk's dts; the frames after it count samples from there
+        if (i === chunk.start || !this.anchored) {
+          this.anchorDts = chunk.dts
           this.anchorSamples = 0
           this.anchored = true
         }
@@ -208,7 +221,7 @@ export default class MpegAudioFramer {
         this.anchorSamples += h.samples
         duration = this.anchorDts + this.samplesToTimeBase(this.anchorSamples, h.sampleRate) - frameDts
       }
-      frames.push({ data: buf.slice(i, i + h.length), dts: frameDts, duration, pos: this.bufPos })
+      frames.push({ data: buf.slice(i, i + h.length), dts: frameDts, duration, pos: chunk.pos })
       this.last = h
       i += h.length
     }
@@ -218,11 +231,8 @@ export default class MpegAudioFramer {
     }
     if (i > 0) {
       this.buf = buf.slice(i)
-      this.bufDts += BigInt(i)
-      if (i >= buf.length - data.length) {
-        // what is left belongs to the chunk just pushed
-        this.bufPos = pos
-      }
+      const keep = this.buf.length ? this.chunks.indexOf(this.chunkAt(i)) : this.chunks.length
+      this.chunks = this.chunks.slice(Math.max(0, keep)).map((c) => ({ ...c, start: c.start - i }))
     }
     return frames
   }
