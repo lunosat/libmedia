@@ -1102,11 +1102,15 @@ export default class IAviFormat extends IFormat {
     if (!this.audioFramers.has(stream.index)) {
       const codecId = stream.codecpar.codecId
       const streamContext = stream.privData as AVIStreamContext
+      // Only streams whose dts counts bytes (CBR: sample size 1, or block align 1): that is where muxers cut frames
+      // across chunks. VBR MPEG audio in AVI has one frame per chunk and keeps the original path.
+      const byteClock = streamContext?.dwSampleSize === 1 || !streamContext?.dwSampleSize && streamContext?.dshowBlockAlign === 1
       this.audioFramers.set(
         stream.index,
-        stream.codecpar.codecType === AVMediaType.AVMEDIA_TYPE_AUDIO
+        byteClock
+          && stream.codecpar.codecType === AVMediaType.AVMEDIA_TYPE_AUDIO
           && (codecId === AVCodecID.AV_CODEC_ID_MP3 || codecId === AVCodecID.AV_CODEC_ID_MP2 || codecId === AVCodecID.AV_CODEC_ID_MP1)
-          ? new MpegAudioFramer({ num: stream.timeBase.num, den: stream.timeBase.den }, streamContext?.dwSampleSize === 1)
+          ? new MpegAudioFramer({ num: stream.timeBase.num, den: stream.timeBase.den }, true)
           : null
       )
     }

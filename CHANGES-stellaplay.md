@@ -16,7 +16,8 @@ GPL-3.0-or-later; their source (FFmpeg from [zhaohappy/FFmpeg](https://github.co
   decoder rejected 4778 of 5169 and the audio stayed silent with its clock stopped. The framer finds the frames (a
   start is trusted only when the next header follows), gives each its exact dts (the byte position on CBR streams with
   dwSampleSize 1, the sample count elsewhere) and resets on seek. On that file it yields the same 51614 frames and
-  timestamps as ffprobe.
+  timestamps as ffprobe. Only streams whose dts counts bytes (CBR) go through it: VBR MPEG audio in AVI has one frame
+  per chunk and keeps the original path.
 
 ### Audio clock
 
