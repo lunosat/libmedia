@@ -6,6 +6,24 @@ The WebAssembly decoders are FFmpeg builds configured with `--enable-gpl --enabl
 GPL-3.0-or-later; their source (FFmpeg from [zhaohappy/FFmpeg](https://github.com/zhaohappy/FFmpeg), branch
 `libmedia7.0`, plus the patches and scripts in this repository) is attached to every release.
 
+## 1.4.0-sp.5 (unreleased)
+
+### AVI with MP3/MP2 audio cut across chunks
+
+- **MPEG audio is re-framed in the AVI demuxer** (`formats/avi/MpegAudioFramer.ts`, used by `IAviFormat.readAVPacket`).
+  Many AVI muxers cut the MP3 into chunks that do not start on a frame (in a real Xvid episode only 2 of 1377 chunks
+  started with a frame header). FFmpeg parses those streams (need_parsing); libmedia passed the chunks as packets, the
+  decoder rejected 4778 of 5169 and the audio stayed silent with its clock stopped. The framer finds the frames (a
+  start is trusted only when the next header follows), gives each its exact dts (the byte position on CBR streams with
+  dwSampleSize 1, the sample count elsewhere) and resets on seek. On that file it yields the same 51614 frames and
+  timestamps as ffprobe.
+
+### Audio clock
+
+- `getAudioClock()` returns NaN when nothing new has reached the speakers for over a second (audio that does not
+  decode, a long stall) and ignores buffers without a timestamp (NOPTS arrived as -2^59). Before, the clock stayed
+  frozen (or garbage) and, since 1.4.0-sp.4, the video followed it: it ran at 2x towards a wrong time.
+
 ## 1.4.0-sp.4 (2026-12-05)
 
 ### Audio/video sync

@@ -179,6 +179,9 @@ import kid2Base64 from './drm/kid2Base64'
 
 export const Events = eventType
 
+// getAudioClock: seconds past the end of the last audio buffer after which there is no audio clock any more
+const AUDIO_CLOCK_STARVED_S = 1
+
 const ObjectFitMap = {
   [RenderMode.FILL]: 'cover',
   [RenderMode.FIT]: 'contain'
@@ -4336,7 +4339,8 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
 
   private onAudioClock(pts: number, time: number, offset: number, length: number) {
     const sampleRate = AVPlayer.audioContext?.sampleRate
-    if (!(pts === pts) || !sampleRate) {
+    // NOPTS_VALUE (a buffer without a timestamp) arrives as a huge negative number: not a time
+    if (!(pts === pts) || !sampleRate || Math.abs(pts) > 1e12) {
       return
     }
     const rate = this.playRate
@@ -4388,6 +4392,12 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
         anchor = anchors[i]
         break
       }
+    }
+    const last = anchors[anchors.length - 1]
+    if (now - (last.time + (last.end - last.pts) / (1000 * last.rate)) > AUDIO_CLOCK_STARVED_S) {
+      // nothing new has reached the speakers for a while (audio that does not decode, a long stall): there is no
+      // audio clock, so the video does not follow a stopped one (it runs on its own, as without audio)
+      return NaN
     }
     const value = anchor.pts + (now - anchor.time) * 1000 * anchor.rate
     // a stalled source stops the clock at the end of the last buffer instead of running ahead

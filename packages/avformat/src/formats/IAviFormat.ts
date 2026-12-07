@@ -4,6 +4,8 @@
  * 版权所有 (C) 2024 赵高兴
  * Copyright (C) 2024 Gaoxing Zhao
  *
+ * Modified for StellaPlay (https://github.com/lunosat/libmedia), 2026-12; see CHANGES-stellaplay.md
+ *
  * 此文件是 libmedia 的一部分
  * This file is part of libmedia.
  * 
@@ -30,6 +32,7 @@ import mktagle from '../function/mktagle'
 import type { AVIMainHeader, AVISample, AVIStreamContext } from './avi/type'
 import { AVFIndexFlags, AVIFlags } from './avi/type'
 import { codecBmpTags } from './riff/riff'
+import MpegAudioFramer, { type MpegAudioFrame } from './avi/MpegAudioFramer'
 
 import {
   memcpyFromUint8Array,
@@ -50,6 +53,7 @@ import {
   avFree,
   addAVPacketData,
   addAVPacketSideData,
+  unrefAVPacket,
   AVPacketFlags,
   NOPTS_VALUE,
   NOPTS_VALUE_BIGINT,
@@ -135,6 +139,11 @@ export default class IAviFormat extends IFormat {
   private context: AVIContext
 
   private options: IAviFormatOptions
+
+  // MPEG audio re-framed from chunks that do not start on a frame (see MpegAudioFramer): one framer per stream
+  // index (null = the stream is passed through) and the frames waiting to be returned
+  private audioFramers = new Map<number, MpegAudioFramer | null>()
+  private framedQueue: { stream: AVStream, frame: MpegAudioFrame }[] = []
 
   constructor(options: IAviFormatOptions = {}) {
     super()
@@ -1089,9 +1098,62 @@ export default class IAviFormat extends IFormat {
     return 0
   }
 
+  private framerFor(stream: AVStream) {
+    if (!this.audioFramers.has(stream.index)) {
+      const codecId = stream.codecpar.codecId
+      const streamContext = stream.privData as AVIStreamContext
+      this.audioFramers.set(
+        stream.index,
+        stream.codecpar.codecType === AVMediaType.AVMEDIA_TYPE_AUDIO
+          && (codecId === AVCodecID.AV_CODEC_ID_MP3 || codecId === AVCodecID.AV_CODEC_ID_MP2 || codecId === AVCodecID.AV_CODEC_ID_MP1)
+          ? new MpegAudioFramer({ num: stream.timeBase.num, den: stream.timeBase.den }, streamContext?.dwSampleSize === 1)
+          : null
+      )
+    }
+    return this.audioFramers.get(stream.index)
+  }
+
+  private writeFrame(avpacket: pointer<AVPacket>, stream: AVStream, frame: MpegAudioFrame) {
+    unrefAVPacket(avpacket)
+    const data: pointer<uint8> = avMalloc(reinterpret_cast<size>(frame.data.length))
+    memcpyFromUint8Array(data, reinterpret_cast<size>(frame.data.length), frame.data)
+    addAVPacketData(avpacket, data, frame.data.length)
+    avpacket.timeBase.den = stream.timeBase.den
+    avpacket.timeBase.num = stream.timeBase.num
+    avpacket.streamIndex = stream.index
+    avpacket.dts = avpacket.pts = frame.dts
+    avpacket.duration = frame.duration
+    avpacket.pos = frame.pos
+    avpacket.flags |= AVPacketFlags.AV_PKT_FLAG_KEY
+  }
+
   public async readAVPacket(formatContext: AVIFormatContext, avpacket: pointer<AVPacket>): Promise<number> {
     try {
-      return await this.readAVPacket_(formatContext, avpacket)
+      while (true) {
+        const queued = this.framedQueue.shift()
+        if (queued) {
+          this.writeFrame(avpacket, queued.stream, queued.frame)
+          return 0
+        }
+        const ret = await this.readAVPacket_(formatContext, avpacket)
+        if (ret < 0) {
+          return ret
+        }
+        const stream = formatContext.streams.find((s) => s.index === avpacket.streamIndex)
+        const framer = stream && this.framerFor(stream)
+        if (!framer) {
+          return ret
+        }
+        // the chunk's bytes go to the framer; whole frames come out (maybe none yet, maybe several)
+        const frames = framer.push(
+          mapUint8Array(avpacket.data, reinterpret_cast<size>(avpacket.size)).slice(),
+          avpacket.dts,
+          avpacket.pos
+        )
+        for (const frame of frames) {
+          this.framedQueue.push({ stream, frame })
+        }
+      }
     }
     catch (error) {
       if (formatContext.ioReader.error !== IOError.END
@@ -1203,6 +1265,9 @@ export default class IAviFormat extends IFormat {
   public async seek(formatContext: AVIFormatContext, stream: AVStream, timestamp: int64, flags: int32): Promise<int64> {
 
     const now = formatContext.ioReader.getPos()
+
+    this.framedQueue.length = 0
+    this.audioFramers.forEach((framer) => framer?.reset())
 
     if (flags & AVSeekFlags.BYTE) {
       await formatContext.ioReader.seek(timestamp)
