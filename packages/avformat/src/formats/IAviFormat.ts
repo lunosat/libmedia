@@ -31,7 +31,7 @@ import { readInfo, readBmpHeader, readWavHeader } from './riff/iriff'
 import mktagle from '../function/mktagle'
 import type { AVIMainHeader, AVISample, AVIStreamContext } from './avi/type'
 import { AVFIndexFlags, AVIFlags } from './avi/type'
-import { codecBmpTags } from './riff/riff'
+import { getBmpCodecId } from './riff/riff'
 import MpegAudioFramer, { type MpegAudioFrame } from './avi/MpegAudioFramer'
 
 import {
@@ -460,7 +460,7 @@ export default class IAviFormat extends IFormat {
                   }
                   streamContext.hasPal = true
                 }
-                stream.codecpar.codecId = codecBmpTags[stream.codecpar.codecTag]
+                stream.codecpar.codecId = getBmpCodecId(stream.codecpar.codecTag)
                 break
               }
               case AVMediaType.AVMEDIA_TYPE_AUDIO: {

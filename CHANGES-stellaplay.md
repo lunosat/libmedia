@@ -6,6 +6,13 @@ The WebAssembly decoders are FFmpeg builds configured with `--enable-gpl --enabl
 GPL-3.0-or-later; their source (FFmpeg from [zhaohappy/FFmpeg](https://github.com/zhaohappy/FFmpeg), branch
 `libmedia7.0`, plus the patches and scripts in this repository) is attached to every release.
 
+## 1.4.0-sp.6 (unreleased)
+
+- **Lower-case FourCC ("xvid", "divx", "dx50"...) is recognized** in AVI and in MKV (`V_MS/VFW/FOURCC`):
+  `riff.getBmpCodecId` tries the exact tag and then one that ignores case, like FFmpeg's `ff_codec_get_id`. Before,
+  an AVI tagged "xvid" had no video codec: the audio played and no frame ever came out (a whole series of Regular
+  Show episodes, Xvid 720x480 + AC-3).
+
 ## 1.4.0-sp.5 (2026-12-07)
 
 ### AVI with MP3/MP2 audio cut across chunks

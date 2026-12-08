@@ -1,3 +1,4 @@
+// Modified for StellaPlay (https://github.com/lunosat/libmedia), 2026-12; see CHANGES-stellaplay.md
 import mktagle from '../../function/mktagle'
 import { AVCodecID, AVStreamMetadataKey } from '@libmedia/avutil'
 
@@ -256,4 +257,40 @@ export const RiffInfo: Record<string, string> = {
   'ISFT': AVStreamMetadataKey.ENCODER,
   'ISMP': AVStreamMetadataKey.TIME_CODE,
   'ITCH': AVStreamMetadataKey.VENDOR
+}
+
+/** The FourCC with its ASCII letters in upper case (tags are little-endian: the first character is the low byte). */
+function upperTag(tag: number) {
+  let out = 0
+  for (let i = 3; i >= 0; i--) {
+    let c = (tag >>> (8 * i)) & 0xff
+    if (c >= 0x61 && c <= 0x7a) {
+      c -= 0x20
+    }
+    out = (out << 8) | c
+  }
+  return out
+}
+
+let codecBmpTagsUpper: Map<number, AVCodecID>
+
+/**
+ * Codec of a BITMAPINFOHEADER FourCC. Like FFmpeg (ff_codec_get_id), an exact match first and then one that ignores
+ * case: muxers write "xvid", "divx", "dx50"... and the table has the upper-case spelling.
+ */
+export function getBmpCodecId(tag: number): AVCodecID | undefined {
+  const id = codecBmpTags[tag]
+  if (id !== undefined) {
+    return id
+  }
+  if (!codecBmpTagsUpper) {
+    codecBmpTagsUpper = new Map()
+    for (const key in codecBmpTags) {
+      const upper = upperTag(+key)
+      if (!codecBmpTagsUpper.has(upper)) {
+        codecBmpTagsUpper.set(upper, codecBmpTags[key])
+      }
+    }
+  }
+  return codecBmpTagsUpper.get(upperTag(tag))
 }

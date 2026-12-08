@@ -4,6 +4,8 @@
  * 版权所有 (C) 2024 赵高兴
  * Copyright (C) 2024 Gaoxing Zhao
  *
+ * Modified for StellaPlay (https://github.com/lunosat/libmedia), 2026-12; see CHANGES-stellaplay.md
+ *
  * 此文件是 libmedia 的一部分
  * This file is part of libmedia.
  * 
@@ -269,7 +271,7 @@ export default class IMatroskaFormat extends IFormat {
           stream.codecpar.codecTag = (track.codecPrivate.data[19] << 24) | (track.codecPrivate.data[18] << 16)
             | (track.codecPrivate.data[17] << 8) | track.codecPrivate.data[16]
 
-          stream.codecpar.codecId = riff.codecBmpTags[stream.codecpar.codecTag] || AVCodecID.AV_CODEC_ID_NONE
+          stream.codecpar.codecId = riff.getBmpCodecId(stream.codecpar.codecTag) || AVCodecID.AV_CODEC_ID_NONE
 
           if (stream.codecpar.codecId === AVCodecID.AV_CODEC_ID_NONE) {
             stream.codecpar.codecId === isomTags.codecIsobmffVideoTags[stream.codecpar.codecTag] || AVCodecID.AV_CODEC_ID_NONE
