@@ -927,7 +927,7 @@ export default class IMatroskaFormat extends IFormat {
     }
 
     // 纳秒时间戳
-    let pts = (this.context.currentCluster.timeCode + static_cast<int64>((timestamp * trackTimestampScale) as float))
+    let pts = (this.context.currentCluster.timeCode + static_cast<int64>((timestamp * trackTimestampScale) as double))
       * static_cast<int64>(this.context.info.timestampScale)
     if (track.codecDelay) {
       pts -= track.codecDelay
@@ -936,7 +936,10 @@ export default class IMatroskaFormat extends IFormat {
     pts /= 1000n
     pts = avRescaleQ(pts, AV_TIME_BASE_Q, stream.timeBase)
 
-    duration = static_cast<int64>((static_cast<int32>(duration) * trackTimestampScale) as float) * static_cast<int64>(this.context.info.timestampScale)
+    // 纳秒 duration
+    duration = static_cast<int64>((static_cast<double>(duration) * trackTimestampScale) as double) * static_cast<int64>(this.context.info.timestampScale)
+      || (track.defaultDuration || 0n) * static_cast<int64>(frameCount)
+    // 微秒
     duration /= 1000n
     duration = avRescaleQ(duration, AV_TIME_BASE_Q, stream.timeBase)
 
