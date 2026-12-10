@@ -916,8 +916,8 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
         return true
       }
 
-      if (this.formatContext.format === AVFormat.AVI) {
-        // avi 封装层没有 pts，不能使用 mse
+      if (this.formatContext.format === AVFormat.AVI || this.formatContext.format === AVFormat.RM) {
+        // avi 封装层没有 pts，不能使用 mse (RealMedia: no MSE codec for RealVideo / RealAudio either)
         return false
       }
 

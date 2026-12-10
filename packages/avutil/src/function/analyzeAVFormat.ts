@@ -4,6 +4,8 @@
  * 版权所有 (C) 2024 赵高兴
  * Copyright (C) 2024 Gaoxing Zhao
  *
+ * Modified for StellaPlay (https://github.com/lunosat/libmedia), 2026-12; see CHANGES-stellaplay.md
+ *
  * 此文件是 libmedia 的一部分
  * This file is part of libmedia.
  * 
@@ -66,6 +68,9 @@ export default async function analyzeAVFormat(ioReader: IOReader, defaultFormat:
   }
   else if (/^WEBVTT/.test(magic)) {
     return AVFormat.WEBVTT
+  }
+  else if (/^\.RMF\0\0/.test(magic)) {
+    return AVFormat.RM
   }
   // 私有的 magic
   else if (/^LIMA/.test(magic)) {

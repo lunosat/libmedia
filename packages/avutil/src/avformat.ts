@@ -4,6 +4,8 @@
  * 版权所有 (C) 2024 赵高兴
  * Copyright (C) 2024 Gaoxing Zhao
  *
+ * Modified for StellaPlay (https://github.com/lunosat/libmedia), 2026-12; see CHANGES-stellaplay.md
+ *
  * 此文件是 libmedia 的一部分
  * This file is part of libmedia.
  * 
@@ -62,7 +64,10 @@ export const enum AVFormat {
   WEBVTT,
   SUBRIP,
   ASS,
-  TTML
+  TTML,
+
+  // StellaPlay: RealMedia (.rm, .rmvb); last so the values above do not move
+  RM
 }
 
 export const enum IOType {

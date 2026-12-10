@@ -118,6 +118,12 @@
       "default": "./dist/esm/formats/IAviFormat.js",
       "types": "./dist/esm/formats/IAviFormat.d.ts"
     },
+    "./IRmFormat": {
+      "import": "./dist/esm/formats/IRmFormat.js",
+      "require": "./dist/cjs/formats/IRmFormat.cjs",
+      "default": "./dist/esm/formats/IRmFormat.js",
+      "types": "./dist/esm/formats/IRmFormat.d.ts"
+    },
     "./IOggFormat": {
       "import": "./dist/esm/formats/IOggFormat.js",
       "require": "./dist/cjs/formats/IOggFormat.cjs",

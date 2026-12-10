@@ -1,3 +1,5 @@
+// Modified for StellaPlay (https://github.com/lunosat/libmedia), 2026-12; see CHANGES-stellaplay.md
+
 import { AVFormat, IOType } from './avformat'
 import { AVCodecID, AVMediaType } from './codec'
 import { AVColorPrimaries, AVColorRange, AVColorSpace, AVColorTransferCharacteristic, AVPixelFormat } from './pixfmt'
@@ -80,6 +82,8 @@ export const Ext2Format: Record<string, AVFormat> = {
   'rtsp': AVFormat.RTSP,
   'rtmp': AVFormat.RTMP,
   'avi': AVFormat.AVI,
+  'rm': AVFormat.RM,
+  'rmvb': AVFormat.RM,
   'avif': AVFormat.AVIF,
   'heic': AVFormat.HEIF
 }
@@ -240,6 +244,7 @@ export const Format2AVFormat: Record<string, AVFormat> = {
   'rtsp': AVFormat.RTSP,
   'rtmp': AVFormat.RTMP,
   'avi': AVFormat.AVI,
+  'rm': AVFormat.RM,
   'h264': AVFormat.H264,
   'h265': AVFormat.HEVC,
   'h266': AVFormat.VVC

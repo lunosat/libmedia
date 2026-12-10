@@ -44,7 +44,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        name: [mpeg4, msmpeg4, mpeg2video, h264, hevc, mp3, aac, ac3, eac3, dca, vorbis, opus, flac, pcm, adpcm, truehd, mp2, alac, amr]
+        # rv: RealVideo 1-4 (rv10/20/30/40); ra: RealAudio Cook, SIPR and RALF (RealMedia .rm/.rmvb)
+        name: [mpeg4, msmpeg4, mpeg2video, h264, hevc, mp3, aac, ac3, eac3, dca, vorbis, opus, flac, pcm, adpcm, truehd, mp2, alac, amr, rv, ra]
         simd: [0]
         include:
           - { name: h264, simd: 1 }
@@ -54,6 +55,7 @@ jobs:
           - { name: mpeg4, simd: 1 }
           - { name: msmpeg4, simd: 1 }
           - { name: mpeg2video, simd: 1 }
+          - { name: rv, simd: 1 }
     steps:
       - uses: actions/checkout@v4
         with: { submodules: true }
