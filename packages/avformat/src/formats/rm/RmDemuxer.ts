@@ -195,6 +195,11 @@ interface TrackState {
   waitAudioKey: boolean
   /** after a seek: drop video until a keyframe */
   waitVideoKey: boolean
+  /**
+   * I/P frames since the seek: B-frames are dropped until there are two, since the ones right after the keyframe
+   * reference a frame before it (the rv decoders reject them: "B-frame without reference data")
+   */
+  refsSinceSeek: number
   /** ac3 in RealMedia ('dnet') is byte swapped */
   swapBytes: boolean
   /** keyframes seen (ascending by pos): seek index */
@@ -315,6 +320,7 @@ export class RmDemuxer {
       audioPos: 0n,
       waitAudioKey: false,
       waitVideoKey: false,
+      refsSinceSeek: 2,
       swapBytes: false,
       keys: [],
       indexed: false
@@ -965,7 +971,7 @@ export class RmDemuxer {
         st.lastRefPts = pts
       }
     }
-    return { pts, dts, intra: type === 0 || type === 1 }
+    return { pts, dts, intra: type === 0 || type === 1, bframe: type === 3 }
   }
 
   private rememberKey(st: TrackState, pos: bigint, ts: number) {
@@ -1048,6 +1054,14 @@ export class RmDemuxer {
           return
         }
         st.waitVideoKey = false
+      }
+      if (times.bframe) {
+        if (st.refsSinceSeek < 2) {
+          return
+        }
+      }
+      else if (st.refsSinceSeek < 2) {
+        st.refsSinceSeek++
       }
       this.queue.push({
         track,
@@ -1163,6 +1177,7 @@ export class RmDemuxer {
       st.audioTimestamp = NaN
       st.waitAudioKey = !!st.audioBuf
       st.waitVideoKey = st.track.type === 'video'
+      st.refsSinceSeek = 0
     }
   }
 

@@ -6,6 +6,39 @@ The WebAssembly decoders are FFmpeg builds configured with `--enable-gpl --enabl
 GPL-3.0-or-later; their source (FFmpeg from [zhaohappy/FFmpeg](https://github.com/zhaohappy/FFmpeg), branch
 `libmedia7.0`, plus the patches and scripts in this repository) is attached to every release.
 
+## 1.4.0-sp.7 (2026-12-10)
+
+### RealMedia (.rm, .rmvb)
+
+- **New demuxer `IRmFormat`** (`AVFormat.RM`, detected by the `.RMF` header, extensions `rm`/`rmvb`). The parsing is in
+  `formats/rm/RmDemuxer.ts`, a port of FFmpeg's `rmdec.c` in plain TypeScript (no cheap structures, so it runs in Node):
+  - RealVideo frames split into slices across packets are reassembled into the layout of FFmpeg's rv decoders (slice
+    count, then offset table, then data); several frames in one packet are split.
+  - RV30/RV40 B-frames get their presentation time from the 13-bit picture timestamp, relative to the last I/P frame
+    (`rv34_parser.c`); dts is derived so it only moves forward.
+  - Interleaved RealAudio (`genr` for Cook/ATRAC3, `Int4` for 28.8, `sipr` with its nibble reordering) is
+    de-interleaved per super block; `vbrs`/`vbrf` (AAC) are split into their frames. Every frame gets a timestamp
+    (the container stamps only the super block), counted in samples (audio time base 1/sample rate). AC-3 (`dnet`) is
+    byte-swapped.
+  - Seeking uses the INDX chunks when the file has them. Without them (many files are cut short and lose the index at
+    the end) an interpolation search over the file finds the keyframe at or before the target (about 3 reads of the
+    1 MiB IOReader buffer per seek on a 1h41 file); keyframes seen while playing or searching are remembered. The
+    reader starts at the audio super block that covers the keyframe, so the sound starts with the picture.
+  - After a seek, RV30/RV40 B-frames are dropped until two I/P frames have been read: the B-frames right after the
+    keyframe reference a frame before it, and the rv decoders reject them ("B-frame without reference data").
+  - On a 1h41 RMVB (RV40 656x352 + Cook 44.1 kHz stereo), all 393740 packets have the same bytes as ffmpeg's
+    `framemd5` and the video timestamps are identical (`build/stellaplay/rm-check`).
+- **CI builds the `rv` (RealVideo 1-4, also `rv-simd`) and `ra` (Cook, SIPR, RALF) decoders**: the build scripts and
+  `getWasmUrl` already knew them, the release did not ship them.
+- RealMedia never goes to MSE (no browser plays RealVideo/RealAudio).
+
+### Video decoding
+
+- **`VideoDecodePipeline` skips a packet the wasm decoder rejects as invalid data** (`AVERROR_INVALIDDATA`) instead of
+  ending the video, up to 64 in a row (the count restarts on every decoded frame and on seek). Before, one damaged or
+  unreferenced packet anywhere (common in old AVI and RMVB files) froze the picture for the rest of the playback while
+  the sound went on. Other errors still end the video as before; WebCodecs decoders are unchanged.
+
 ## 1.4.0-sp.6 (2026-12-08)
 
 - **Lower-case FourCC ("xvid", "divx", "dx50"...) is recognized** in AVI and in MKV (`V_MS/VFW/FOURCC`):

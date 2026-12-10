@@ -106,6 +106,11 @@ import { isAlphaVideoFrame } from './util'
 
 import type { Data } from '@libmedia/common'
 
+
+/** FFmpeg AVERROR_INVALIDDATA (FFERRTAG('I','N','D','A')) */
+const AVERROR_INVALIDDATA = -1094995529
+/** invalid packets in a row that are skipped before the decode fails */
+const MAX_INVALID_DATA_RUN = 64
 export interface VideoDecodeTaskOptions extends TaskOptions {
   resource: ArrayBuffer | WebAssemblyResource
   enableHardware: boolean
@@ -132,6 +137,9 @@ type SelfTask = Omit<VideoDecodeTaskOptions, 'resource'> & {
   inputEnd: boolean
 
   needKeyFrame: boolean
+
+  /** StellaPlay: packets in a row the wasm decoder rejected as invalid data (skipped up to MAX_INVALID_DATA_RUN) */
+  invalidDataRun: number
 
   parameters: pointer<AVCodecParameters>
 
@@ -289,6 +297,7 @@ export default class VideoDecodePipeline extends Pipeline {
       inputEnd: false,
       targetDecoder: null,
       needKeyFrame: true,
+      invalidDataRun: 0,
       parameters: nullptr,
       hardwareRetryCount: 0,
       lastDecodeTimestamp: 0,
@@ -467,6 +476,17 @@ export default class VideoDecodePipeline extends Pipeline {
 
                 if (ret < 0) {
                   task.stats.videoDecodeErrorPacketCount++
+                  // StellaPlay: a packet the wasm decoder rejects as invalid data (a damaged frame, a B-frame whose
+                  // reference is gone) is skipped, as FFmpeg players do; before, the first one ended the video. Only a
+                  // long run of them still fails.
+                  if (!(task.targetDecoder instanceof WebVideoDecoder)
+                    && ret === AVERROR_INVALIDDATA
+                    && ++task.invalidDataRun <= MAX_INVALID_DATA_RUN
+                  ) {
+                    logger.warn(`skip a packet the decoder rejected (invalid data), taskId: ${options.taskId}`)
+                    task.avpacketPool.release(avpacket)
+                    continue
+                  }
                   // 硬解或者 webcodecs 软解失败
                   if ((task.targetDecoder instanceof WebVideoDecoder) && task.softwareDecoder) {
 
@@ -539,6 +559,7 @@ export default class VideoDecodePipeline extends Pipeline {
                   rightIPCPort.reply(request, ret)
                   break
                 }
+                task.invalidDataRun = 0
                 task.avpacketPool.release(avpacket)
                 // WebVideoDecoder 队列中的 EncodedVideoChunk 过多会导致内存占用激增，这里控制一下
                 while (task.targetDecoder instanceof WebVideoDecoder
@@ -955,6 +976,7 @@ export default class VideoDecodePipeline extends Pipeline {
       })
       task.frameCaches.length = 0
       task.needKeyFrame = true
+      task.invalidDataRun = 0
       task.inputEnd = false
       task.lastDecodeTimestamp = getTimestamp()
       task.autoLateSince = 0
