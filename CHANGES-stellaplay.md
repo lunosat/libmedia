@@ -6,6 +6,26 @@ The WebAssembly decoders are FFmpeg builds configured with `--enable-gpl --enabl
 GPL-3.0-or-later; their source (FFmpeg from [zhaohappy/FFmpeg](https://github.com/zhaohappy/FFmpeg), branch
 `libmedia7.0`, plus the patches and scripts in this repository) is attached to every release.
 
+## 1.4.0-sp.8 (2026-12-10)
+
+### Audio clock with laced Matroska audio
+
+- **Every frame of a laced Matroska block gets its own timestamp** (`IMatroskaFormat.parseBlock`). mkvmerge puts
+  several audio frames in one block (8 AC-3 frames = 256 ms is common) with one timestamp. libmedia gave all of them
+  the block's pts and the whole block's duration, so the audio render's pts stood still for 256 ms and then jumped:
+  `getAudioClock()` became a sawtooth (72 ms standard deviation, 150 steps backwards in 10 s) and the video, which
+  follows that clock since sp.4, sped up and slowed down all the time ("little jumps", audio out of sync). Like FFmpeg's
+  `matroskadec`, frame i now gets pts + i * (BlockDuration / frames), or + i * the track's `DefaultDuration`, which is
+  now parsed (`TRACK_DEFAULT_DURATION`); each packet's duration is that of one frame.
+- **The audio render places a frame that repeats the previous frame's pts right after it** (`clockPts` in
+  `AudioRenderPipeline`, normal and fake play), counting the samples. This covers laced blocks with no duration in the
+  file and any other source that stamps only the first of several frames. Frames with a new pts are taken as they come,
+  and a seek starts counting again.
+- Measured (`getAudioClock()` sampled each animation frame for 10 s, Firefox and Chrome, cross-origin isolated, 1280x720
+  H.264 + AC-3 or AAC re-laced 8 frames per block): standard deviation 71-72 ms (AC-3) and 48-49 ms (AAC) with 127-148
+  steps backwards before; 3-4 ms and none after, with or without `DefaultDuration`, from the start and after a seek. Files
+  without lacing are unchanged (3 ms).
+
 ## 1.4.0-sp.7 (2026-12-10)
 
 ### RealMedia (.rm, .rmvb)

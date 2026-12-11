@@ -4,6 +4,8 @@
  * 版权所有 (C) 2024 赵高兴
  * Copyright (C) 2024 Gaoxing Zhao
  *
+ * Modified for StellaPlay (https://github.com/lunosat/libmedia), 2026-12; see CHANGES-stellaplay.md
+ *
  * 此文件是 libmedia 的一部分
  * This file is part of libmedia.
  * 
@@ -436,6 +438,11 @@ export const EbmlSyntaxTrackEntry: Partial<Record<EBMLId, EbmlSyntax<TrackEntry>
   [EBMLId.TRACK_TIME_CODE_SCALE]: {
     type: EbmlType.DOUBLE,
     filedName: 'timeScale'
+  },
+  // nanoseconds per frame; gives every frame of a laced block its own timestamp
+  [EBMLId.TRACK_DEFAULT_DURATION]: {
+    type: EbmlType.UINT64,
+    filedName: 'defaultDuration'
   },
   [EBMLId.CODEC_ID]: {
     type: EbmlType.STRING,

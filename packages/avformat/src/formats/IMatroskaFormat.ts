@@ -936,8 +936,26 @@ export default class IMatroskaFormat extends IFormat {
     duration /= 1000n
     duration = avRescaleQ(duration, AV_TIME_BASE_Q, stream.timeBase)
 
+    // A laced block (several frames, usually audio) carries one timestamp. Like FFmpeg's matroskadec, frame i gets
+    // pts + i * (block duration / frames), or + i * DefaultDuration of the track. Before, every frame got the block's
+    // pts and duration: the audio clock stood still for the whole block and then jumped (8 AC-3 frames = 256 ms).
+    // Without either duration the frames keep the block's pts (the audio render then counts samples).
+    const defaultDuration = track.defaultDuration ? static_cast<int64>(track.defaultDuration) : 0n
+    const laceTimed = frameCount > 1 && (duration > 0n || defaultDuration > 0n)
+    const laceOffset = (i: int32): int64 => {
+      if (!laceTimed || i === 0) {
+        return 0n
+      }
+      if (duration > 0n) {
+        return duration * static_cast<int64>(i) / static_cast<int64>(frameCount)
+      }
+      return avRescaleQ(defaultDuration * static_cast<int64>(i) / 1000n, AV_TIME_BASE_Q, stream.timeBase)
+    }
+    const laceDuration = laceTimed ? laceOffset(1) : duration
+
     for (let i = 0; i < frameCount; i++) {
       const avpacket = i !== 0 ? createAVPacket() : packet
+      const framePts = pts + laceOffset(i)
 
       let size = frameSize[i]
       let offset = 0
@@ -962,9 +980,9 @@ export default class IMatroskaFormat extends IFormat {
       avpacket.pos = basePos + this.blockReader.getPos()
       avpacket.streamIndex = stream.index
       avpacket.timeBase = stream.timeBase
-      avpacket.pts = pts
+      avpacket.pts = framePts
       avpacket.size = size
-      avpacket.duration = duration
+      avpacket.duration = laceDuration
       const data: pointer<uint8> = avMalloc(size)
       if (header) {
         memcpyFromUint8Array(data, offset, header)
@@ -975,7 +993,7 @@ export default class IMatroskaFormat extends IFormat {
 
       if (stream.codecpar.codecType !== AVMediaType.AVMEDIA_TYPE_VIDEO) {
         avpacket.flags |= AVPacketFlags.AV_PKT_FLAG_KEY
-        avpacket.dts = pts
+        avpacket.dts = framePts
       }
       else {
         if (isKey) {
@@ -1007,8 +1025,8 @@ export default class IMatroskaFormat extends IFormat {
         formatContext.interval.packetBuffer.push(avpacket)
       }
 
-      if (this.context.maxPts < pts) {
-        this.context.maxPts = pts
+      if (this.context.maxPts < framePts) {
+        this.context.maxPts = framePts
       }
     }
 

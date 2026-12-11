@@ -156,6 +156,14 @@ type SelfTask = AudioRenderTaskOptions & {
    */
   lastFrameDuration: double
 
+  /**
+   * Source pts (ms) and duration of the last frame given to the clock, and the media time given to it: frames that
+   * come with the same pts as the one before are placed right after it (see clockPts).
+   */
+  lastSourcePts: int64
+  lastSourceDuration: double
+  lastClockPts: double
+
   firstPlayed: boolean
   lastNotifyPTS: int64
   currentPTS: int64
@@ -227,6 +235,9 @@ export default class AudioRenderPipeline extends Pipeline {
       stretchpitcherSticky: false,
       stretchpitcherOpening: null,
       lastFrameDuration: 0,
+      lastSourcePts: NOPTS_VALUE_BIGINT,
+      lastSourceDuration: 0,
+      lastClockPts: 0,
       lastNotifyPTS: 0n,
       currentPTS: NOPTS_VALUE_BIGINT,
       lastMasterPts: NOPTS_VALUE_BIGINT,
@@ -303,7 +314,7 @@ export default class AudioRenderPipeline extends Pipeline {
           logger.debug(`got first audio frame, pts: ${audioFrame.pts}(${start}ms), taskId: ${task.taskId}`)
         }
 
-        const pts = avRescaleQ2(audioFrame.pts, addressof(audioFrame.timeBase), AV_MILLI_TIME_BASE_Q)
+        const pts = this.clockPts(task, audioFrame)
         if (pts > 0n && (task.masterTimer.getMasterTime() - pts > MASTER_SYNC_THRESHOLD)) {
           task.masterTimer.setMasterTime(pts)
         }
@@ -714,6 +725,26 @@ export default class AudioRenderPipeline extends Pipeline {
   }
 
   /**
+   * Media time (ms) of a frame about to be played, for the clock. A frame with the same source pts as the frame before
+   * it is placed right after that one (pts + duration): containers that stamp only the first of several frames (a laced
+   * Matroska block without durations) would otherwise stop the clock for the whole block and then make it jump.
+   * Called once per frame, when it is played (normal or fake play).
+   */
+  private clockPts(task: SelfTask, audioFrame: pointer<AVFrameRef>): int64 {
+    const pts = avRescaleQ2(audioFrame.pts, addressof(audioFrame.timeBase), AV_MILLI_TIME_BASE_Q)
+    const duration = audioFrame.sampleRate > 0 ? audioFrame.nbSamples * 1000 / audioFrame.sampleRate : 0
+    if (pts === task.lastSourcePts && task.lastSourceDuration > 0) {
+      task.lastClockPts += task.lastSourceDuration
+    }
+    else {
+      task.lastClockPts = Number(pts)
+    }
+    task.lastSourcePts = pts
+    task.lastSourceDuration = duration
+    return static_cast<int64>(Math.round(task.lastClockPts))
+  }
+
+  /**
    * Media time (ms) of the first of the nbSamples samples just written to an output buffer.
    */
   private getBufferStartPts(task: SelfTask, nbSamples: int32): double {
@@ -930,6 +961,8 @@ export default class AudioRenderPipeline extends Pipeline {
 
         if (pts >= timestamp) {
           task.paddingAVFrame = audioFrame
+          // the frame goes through clockPts again when it is played: start counting from it
+          task.lastSourcePts = NOPTS_VALUE_BIGINT
           task.ended = false
           task.lastNotifyPTS = pts
           task.stats.audioCurrentTime = pts
@@ -1114,10 +1147,11 @@ export default class AudioRenderPipeline extends Pipeline {
 
     task.fakePlaySamples += static_cast<int64>(audioFrame.nbSamples)
 
+    const playedPts = this.clockPts(task, audioFrame)
     task.avframePool.release(audioFrame)
-    task.currentPTS = pts
+    task.currentPTS = playedPts
     task.stats.audioFrameDropCount++
-    task.stats.audioNextTime = pts
+    task.stats.audioNextTime = playedPts
 
     if (task.lastRenderTimestamp) {
       task.stats.audioFrameRenderIntervalMax = Math.max(
