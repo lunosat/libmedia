@@ -6,7 +6,7 @@ The WebAssembly decoders are FFmpeg builds configured with `--enable-gpl --enabl
 GPL-3.0-or-later; their source (FFmpeg from [zhaohappy/FFmpeg](https://github.com/zhaohappy/FFmpeg), branch
 `libmedia7.0`, plus the patches and scripts in this repository) is attached to every release.
 
-## 1.4.0-sp.9 (unreleased)
+## 1.4.0-sp.9 (2026-12-10)
 
 ### From upstream (zhaohappy/libmedia after v1.4.0, up to bb7fba4, cherry-picked)
 
