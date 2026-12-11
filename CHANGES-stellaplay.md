@@ -6,6 +6,53 @@ The WebAssembly decoders are FFmpeg builds configured with `--enable-gpl --enabl
 GPL-3.0-or-later; their source (FFmpeg from [zhaohappy/FFmpeg](https://github.com/zhaohappy/FFmpeg), branch
 `libmedia7.0`, plus the patches and scripts in this repository) is attached to every release.
 
+## 1.4.0-sp.9 (unreleased)
+
+### From upstream (zhaohappy/libmedia after v1.4.0, up to bb7fba4, cherry-picked)
+
+- Seeking: the software decoder skips the non-reference frames before the seek target (8bb116f, mpv's
+  hr-seek-framedrop); a seek no longer waits on an audio that already ended, and restarts it when going back before its
+  end (e984799, 974de87); leftover decoder timestamps are dropped when draining before a backward seek (c69e81d).
+- `WebVideoDecoder.isSupported` is awaited (63da932): before, the promise was always truthy, so every codec WebCodecs
+  does not decode (MPEG-4 Part 2, MPEG-2, RealVideo...) first opened a WebCodecs software decoder, failed and recreated
+  the wasm one. The decoder fallback now also switches the active decoder (78606d0).
+- Matroska: a seek head entry is followed once (7a968f6, files from IDM's mkvlib looped for good); `CodecDelay` is read
+  and the timestamps use doubles (from bb7fba4).
+- Network: HTTP failures reach the demuxer as `NETWORK_ERROR` instead of `DATA_INVALID`, and aborting while the file
+  length is fetched no longer throws (ffbe54b, 833e99d).
+- MSE (only above 1080p without a hardware decoder, or Safari): fc9afdc, a0e7202, d22d274, 89a2077, 2c3e74e.
+- HDR names, `detectHDR` null checks, docs, `cheap` update (shared memory falls back to 8192 pages when the maximum
+  cannot be reserved).
+- Not taken: 7ce3448 (lower-case `xvid`, already covered since sp.6 for every FourCC).
+
+**Merged with this fork:**
+
+- The skipping before the seek target and the automatic skipping of sp.3 go through one place
+  (`updateAutoDiscard`): the level applied is the highest of the play rate one, the automatic one and the seek one, so
+  none undoes another.
+- Matroska lacing keeps sp.8's per-frame timestamps; from bb7fba4 only `CodecDelay`, the doubles and the block duration
+  taken from `DefaultDuration` when `BlockDuration` is missing.
+
+### Frame times in AVI when the decoder skips B-frames
+
+- **`WasmVideoDecoder` keeps `dtsQueue` aligned when a B-VOP gives no frame** (MPEG-4 Part 2 without pts, i.e. AVI).
+  Without pts every packet puts its dts in the queue and every output frame takes the smallest one. A skipped B-VOP
+  (`AVDISCARD_NONREF`/`BIDIR`, or fewer than two reference frames since the flush, as after a seek into an open GOP)
+  left its dts behind, and every later frame got the time of an earlier one. With 8bb116f, a seek 3 s before the end
+  of a 1080p Xvid with B-frames showed no frame at all (all of them stamped before the target). A B-frame is shown
+  right after it is decoded, so its slot is the dts of the packet before it: the newest entry is moved on instead of
+  adding one. The VOP types come from the packet (start code `00 00 01 B6`); packed bitstream ("P+B" in one chunk)
+  decodes the B-VOP with the next packet.
+- For the other codecs without pts (H.264, HEVC, MPEG-2 in AVI) the non-reference skipping is not applied, since it
+  cannot be told which frames come out.
+- **FFmpeg pinned to libmedia7.0 9240e2b** (sign of the H.264 SIMD 8x8 IDCT, which showed artifacts in High profile
+  decoded by `h264-simd.wasm`).
+
+Measured on the bench (Chrome and Firefox headless, cross-origin isolated): backward seeks in AVI Xvid with B-frames
+froze the picture with sp.8 (sound going on, video up to 73 s behind; a real episode too) and now land; a seek after
+the end now moves the picture (it stayed at the end); a seek 3 s before the end shows frames again; RMVB decodes about
+40% fewer frames for the same seeks; laced Matroska audio clock unchanged (3 ms deviation, no steps back).
+
 ## 1.4.0-sp.8 (2026-12-10)
 
 ### Audio clock with laced Matroska audio

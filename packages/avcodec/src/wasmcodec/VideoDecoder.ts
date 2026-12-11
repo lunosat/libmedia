@@ -4,6 +4,8 @@
  * 版权所有 (C) 2024 赵高兴
  * Copyright (C) 2024 Gaoxing Zhao
  *
+ * Modified for StellaPlay (https://github.com/lunosat/libmedia), 2026-12; see CHANGES-stellaplay.md
+ *
  * 此文件是 libmedia 的一部分
  * This file is part of libmedia.
  * 
@@ -36,12 +38,14 @@ import {
   avMallocz,
   errorType,
   type AVRational,
-  AVCodecParameterFlags
+  AVCodecParameterFlags,
+  AVCodecID
 } from '@libmedia/avutil'
 
 import {
   type WebAssemblyResource,
-  WebAssemblyRunner
+  WebAssemblyRunner,
+  mapUint8Array
 } from '@libmedia/cheap'
 
 import { logger, support, object, is, type Data } from '@libmedia/common'
@@ -102,6 +106,11 @@ export default class WasmVideoDecoder {
   private timeBase: AVRational | undefined
 
   private dtsQueue: int64[] = []
+
+  // MPEG-4 Part 2 without pts (AVI): what the decoder will skip, so that dtsQueue keeps one entry per output frame
+  private discard: AVDiscard = AVDiscard.AVDISCARD_DEFAULT
+  private refsSinceFlush: number = 0
+  private packedBPending: boolean = false
 
   constructor(options: WasmVideoDecoderOptions) {
     this.options = options
@@ -192,6 +201,7 @@ export default class WasmVideoDecoder {
     this.parameters = parameters
     this.timeBase = undefined
     this.dtsQueue.length = 0
+    this.resetNoPtsState()
     return 0
   }
 
@@ -219,7 +229,7 @@ export default class WasmVideoDecoder {
     }
 
     if (this.parameters.flags & AVCodecParameterFlags.AV_CODECPAR_FLAG_NO_PTS) {
-      this.dtsQueue.push(avpacket.dts)
+      this.queueDts(avpacket)
     }
 
     while (true) {
@@ -260,7 +270,7 @@ export default class WasmVideoDecoder {
     }
 
     if (this.parameters.flags & AVCodecParameterFlags.AV_CODECPAR_FLAG_NO_PTS) {
-      this.dtsQueue.push(avpacket.dts)
+      this.queueDts(avpacket)
     }
 
     while (true) {
@@ -290,6 +300,7 @@ export default class WasmVideoDecoder {
       if (ret < 1) {
         // Packets that produce no frame can leave DTS entries after draining.
         this.dtsQueue.length = 0
+        this.resetNoPtsState()
         return ret
       }
       this.outputAVFrame()
@@ -310,6 +321,7 @@ export default class WasmVideoDecoder {
       const ret = await this.receiveAVFrameAsync()
       if (ret < 1) {
         this.dtsQueue.length = 0
+        this.resetNoPtsState()
         return ret
       }
       this.outputAVFrame()
@@ -344,7 +356,61 @@ export default class WasmVideoDecoder {
    * @param discard 
    */
   public setSkipFrameDiscard(discard: AVDiscard) {
+    // Without pts the frames are stamped from dtsQueue in output order, which only stays right when the frames the
+    // decoder skips are known (queueDts). That is done for MPEG-4 Part 2; for the other codecs without pts (H.264, HEVC,
+    // MPEG-2 in AVI) skipping non-reference frames would shift every later timestamp, so it is not applied.
+    if ((this.parameters?.flags & AVCodecParameterFlags.AV_CODECPAR_FLAG_NO_PTS)
+      && this.parameters.codecId !== AVCodecID.AV_CODEC_ID_MPEG4
+      && discard > AVDiscard.AVDISCARD_DEFAULT
+      && discard < AVDiscard.AVDISCARD_NONINTRA
+    ) {
+      discard = AVDiscard.AVDISCARD_DEFAULT
+    }
+    this.discard = discard
     this.decoder.invoke('decoder_discard', discard)
+  }
+
+  private resetNoPtsState() {
+    this.refsSinceFlush = 0
+    this.packedBPending = false
+  }
+
+  /**
+   * Without pts (AVI) every packet puts its dts in dtsQueue and every output frame takes the smallest one: with one frame
+   * out per packet that gives the frames their presentation order. A B-VOP the decoder skips (AVDISCARD_NONREF or BIDIR,
+   * or no two reference frames since the flush, as after a seek into an open GOP) gives no frame: its dts would be left
+   * over and every later frame would get the time of an earlier one (after a seek, all of them before the target). A
+   * B-frame is shown right after it is decoded, so its slot is the dts of the packet decoded before it: the newest entry
+   * of the queue is moved on to this packet's dts instead of adding one. Packed bitstream (DivX/Xvid "P+B" in one chunk)
+   * decodes the B-VOP with the next packet.
+   */
+  private queueDts(avpacket: pointer<AVPacket>) {
+    if (this.parameters.codecId === AVCodecID.AV_CODEC_ID_MPEG4) {
+      let isB = false
+      if (this.packedBPending) {
+        this.packedBPending = false
+        isB = true
+      }
+      else {
+        const types = mpeg4VopTypes(mapUint8Array(avpacket.data, reinterpret_cast<size>(avpacket.size)))
+        if (types.length) {
+          isB = types[0] === MPEG4_VOP_B
+          if (!isB) {
+            this.refsSinceFlush++
+          }
+          this.packedBPending = types.length > 1 && types[types.length - 1] === MPEG4_VOP_B
+        }
+      }
+      const skipped = isB
+        && (this.refsSinceFlush < 2
+          || this.discard >= AVDiscard.AVDISCARD_NONREF && this.discard < AVDiscard.AVDISCARD_NONINTRA
+        )
+      if (skipped && this.dtsQueue.length) {
+        this.dtsQueue[this.dtsQueue.length - 1] = avpacket.dts
+        return
+      }
+    }
+    this.dtsQueue.push(avpacket.dts)
   }
 
   /**
@@ -358,4 +424,22 @@ export default class WasmVideoDecoder {
     }
     return 0
   }
+}
+
+const MPEG4_VOP_B = 2
+
+/**
+ * vop_coding_type (0 I, 1 P, 2 B, 3 S) of every VOP (start code 00 00 01 B6) in an MPEG-4 Part 2 packet
+ */
+function mpeg4VopTypes(data: Uint8Array) {
+  const types: number[] = []
+  for (let i = 0; i + 4 < data.length; i++) {
+    if (data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 1) {
+      if (data[i + 3] === 0xb6) {
+        types.push(data[i + 4] >>> 6)
+      }
+      i += 2
+    }
+  }
+  return types
 }
