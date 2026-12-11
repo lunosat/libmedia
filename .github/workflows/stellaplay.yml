@@ -16,7 +16,7 @@ env:
   EMSDK_VERSION: 3.1.67
   FFMPEG_REPO: https://github.com/zhaohappy/FFmpeg.git
   # branch libmedia7.0 (n7.0.1 + libmedia patches)
-  FFMPEG_COMMIT: 3a14ab29692763e561610412cdeb1985da4e3cd8
+  FFMPEG_COMMIT: 9240e2b2a2312eae6d9632eb2b3cce234aa602de
 
 jobs:
   util:
