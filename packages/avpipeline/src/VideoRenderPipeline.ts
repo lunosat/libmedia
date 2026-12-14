@@ -328,7 +328,7 @@ export default class VideoRenderPipeline extends Pipeline {
     else {
       return false
     }
-    if (task.ended) {
+    if (task.ended || !task.loop) {
       return
     }
     task.frontBuffered = false
