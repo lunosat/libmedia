@@ -67,6 +67,9 @@ export default class Controller {
   private audioRenderControlIPCPort: IPCPort
   private muxerControlIPCPort: IPCPort
   private demuxerControlIPCPort: IPCPort
+  // control ports of other demux tasks of the same player (external audio)
+  private extraDemuxerControlChannels: { channel: MessageChannel, ipcPort: IPCPort }[] = []
+  private enableWorker: boolean
 
   private observer: ControllerObserver
 
@@ -82,6 +85,7 @@ export default class Controller {
 
   constructor(observer: ControllerObserver, enableWorker: boolean) {
     this.observer = observer
+    this.enableWorker = enableWorker
     this.videoRenderControlChannel = createMessageChannel(enableWorker)
     this.audioRenderControlChannel = createMessageChannel(enableWorker)
     this.muxerControlChannel = createMessageChannel(enableWorker)
@@ -142,23 +146,7 @@ export default class Controller {
       }
     })
 
-    this.demuxerControlIPCPort.on(REQUEST, async (request: RpcMessage) => {
-      switch (request.method) {
-        case 'getDecoderResource':
-          this.demuxerControlIPCPort.reply(
-            request,
-            await this.observer.onGetDecoderResource(request.params.mediaType, request.params.codecId)
-          )
-          break
-      }
-    })
-    this.demuxerControlIPCPort.on(NOTIFY, async (request: RpcMessage) => {
-      switch (request.method) {
-        case 'demuxError':
-          this.observer.onError(new Error(`demux error, code: ${request.params.code}`))
-          break
-      }
-    })
+    this.listenDemuxerControl(this.demuxerControlIPCPort)
 
     this.onVisibilityChange = (event: any) => {
       this.visibilityHidden = document.visibilityState === 'hidden' && !this.observer.isPictureInPicture()
@@ -192,6 +180,46 @@ export default class Controller {
 
   public getDemuxerControlPort() {
     return this.demuxerControlChannel.port1
+  }
+
+  private listenDemuxerControl(ipcPort: IPCPort) {
+    ipcPort.on(REQUEST, async (request: RpcMessage) => {
+      switch (request.method) {
+        case 'getDecoderResource':
+          ipcPort.reply(
+            request,
+            await this.observer.onGetDecoderResource(request.params.mediaType, request.params.codecId)
+          )
+          break
+      }
+    })
+    ipcPort.on(NOTIFY, async (request: RpcMessage) => {
+      switch (request.method) {
+        case 'demuxError':
+          this.observer.onError(new Error(`demux error, code: ${request.params.code}`))
+          break
+      }
+    })
+  }
+
+  /**
+   * A control port for another demux task of the same player (a second source, such as an external audio file):
+   * decoder resources for its stream analysis and its demux errors. Released by destroyDemuxerControlPort or destroy.
+   */
+  public createDemuxerControlPort() {
+    const channel = createMessageChannel(this.enableWorker)
+    const ipcPort = new IPCPort(channel.port2)
+    this.listenDemuxerControl(ipcPort)
+    this.extraDemuxerControlChannels.push({ channel, ipcPort })
+    return channel.port1
+  }
+
+  public destroyDemuxerControlPort(port: MessagePort) {
+    const index = this.extraDemuxerControlChannels.findIndex((item) => item.channel.port1 === port)
+    if (index >= 0) {
+      this.extraDemuxerControlChannels[index].ipcPort.destroy()
+      this.extraDemuxerControlChannels.splice(index, 1)
+    }
   }
 
   public setTimeUpdateListenType(type: AVMediaType) {
@@ -252,6 +280,10 @@ export default class Controller {
     if (this.demuxerControlIPCPort) {
       this.demuxerControlIPCPort.destroy()
     }
+    this.extraDemuxerControlChannels.forEach((item) => {
+      item.ipcPort.destroy()
+    })
+    this.extraDemuxerControlChannels.length = 0
 
     if (this.onVisibilityChange) {
       document.removeEventListener('visibilitychange', this.onVisibilityChange)

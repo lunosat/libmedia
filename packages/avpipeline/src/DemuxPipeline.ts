@@ -51,7 +51,10 @@ import {
   getAVPacketSideData,
   refAVPacket,
   serializeAVPacket,
-  analyzeAVFormat
+  analyzeAVFormat,
+  unrefAVPacket,
+  AVSeekFlags,
+  NOPTS_VALUE_BIGINT
 } from '@libmedia/avutil'
 
 import {
@@ -133,6 +136,31 @@ const DEMUX_BURST_MS = 4
  */
 const AUDIO_REFERENCE_PACKET_RATE = 47
 
+/**
+ * Time map tasks: after a seek, how much (ms) of the connected streams before the seek time is still handed out (the
+ * decoder's warm up; the renderer drops it)
+ */
+const TIME_MAP_SEEK_PREROLL = 300
+
+/**
+ * Maps the timestamps of a task onto another timeline (a second file played along with the main one, e.g. the audio
+ * of another release of the same movie): a time t of this source is shown at (t - offset) / rate.
+ */
+export interface DemuxTimeMap {
+  /**
+   * time of this source (ms) at the instant 0 of the main timeline; may be negative
+   */
+  offset: number
+  /**
+   * seconds of this source per second of the main timeline (1: same speed)
+   */
+  rate: number
+  /**
+   * end of the main timeline (ms): packets of the connected streams past it end the task; 0 or missing: no end
+   */
+  end?: number
+}
+
 export interface DemuxTaskOptions extends TaskOptions {
   format?: AVFormat
   bufferLength?: number
@@ -143,6 +171,11 @@ export interface DemuxTaskOptions extends TaskOptions {
   avpacketList: pointer<List<pointer<AVPacketRef>>>
   avpacketListMutex: pointer<Mutex>
   flags?: int32
+  /**
+   * the packets of this task are moved onto another timeline (see DemuxTimeMap); seek takes and returns times of
+   * that timeline
+   */
+  timeMap?: DemuxTimeMap
 }
 
 type SelfTask = DemuxTaskOptions & {
@@ -171,6 +204,12 @@ type SelfTask = DemuxTaskOptions & {
   lastVideoDts: int64
 
   avpacketPool: AVPacketPool
+
+  /**
+   * time map tasks: after a seek, packets of the connected streams that end before this time (ms, main timeline) are
+   * skipped (see readAVPacket); NaN once a packet reaches it
+   */
+  timeMapSkipBefore?: number
 }
 
 export default class DemuxPipeline extends Pipeline {
@@ -847,10 +886,77 @@ export default class DemuxPipeline extends Pipeline {
     return minQueueLength
   }
 
+  /**
+   * demux.readAVPacket with the task's time map applied: pts, dts and duration are moved onto the main timeline,
+   * packets that land before its 0 are skipped, and a packet of a connected stream past its end ends the task.
+   */
+  private async readAVPacket(task: SelfTask, avpacket: pointer<AVPacketRef>): Promise<int32> {
+    while (true) {
+      const ret = await demux.readAVPacket(task.formatContext, avpacket)
+      const map = task.timeMap
+      if (ret || !map) {
+        return ret
+      }
+      // offset in the packet's time base
+      const offset = map.offset * avpacket.timeBase.den / (avpacket.timeBase.num * 1000)
+      const rate = map.rate > 0 ? map.rate : 1
+      if (avpacket.pts !== NOPTS_VALUE_BIGINT) {
+        avpacket.pts = static_cast<int64>(Math.round((static_cast<double>(avpacket.pts) - offset) / rate))
+      }
+      if (avpacket.dts !== NOPTS_VALUE_BIGINT) {
+        avpacket.dts = static_cast<int64>(Math.round((static_cast<double>(avpacket.dts) - offset) / rate))
+      }
+      if (rate !== 1 && avpacket.duration > 0n) {
+        avpacket.duration = static_cast<int64>(Math.round(static_cast<double>(avpacket.duration) / rate))
+      }
+      const time = avpacket.pts !== NOPTS_VALUE_BIGINT ? avpacket.pts : avpacket.dts
+      if (time === NOPTS_VALUE_BIGINT) {
+        return ret
+      }
+      if (time < 0n) {
+        continue
+      }
+      if (Number.isFinite(task.timeMapSkipBefore) && task.cacheAVPackets.has(avpacket.streamIndex)) {
+        // after a seek the other source lands on its keyframe before the time (seconds before it with a long GOP,
+        // a Matroska seeking by the video cues or an AVI): its audio up to there would be decoded and dropped
+        // packet by packet, the audio starting late. Packets of the connected streams that end before the time
+        // (less a margin for the decoder) are not handed out.
+        const end = avpacket.duration > 0n ? time + avpacket.duration : time
+        if (static_cast<double>(avRescaleQ2(end, addressof(avpacket.timeBase), AV_MILLI_TIME_BASE_Q)) < task.timeMapSkipBefore) {
+          continue
+        }
+        task.timeMapSkipBefore = NaN
+      }
+      if (map.end > 0
+        && task.cacheAVPackets.has(avpacket.streamIndex)
+        && static_cast<double>(avRescaleQ2(time, addressof(avpacket.timeBase), AV_MILLI_TIME_BASE_Q)) > map.end
+      ) {
+        unrefAVPacket(avpacket)
+        return IOError.END
+      }
+      return ret
+    }
+  }
+
+  /**
+   * Moves the task onto another timeline (or back to its own with rate 1 and offset 0). The packets already queued
+   * keep their times: seek after changing it.
+   */
+  public async setTimeMap(taskId: string, offset: number, rate: number, end?: number) {
+    const task = this.tasks.get(taskId)
+    if (task) {
+      task.timeMap = {
+        offset,
+        rate: rate > 0 ? rate : 1,
+        end: end ?? task.timeMap?.end
+      }
+    }
+  }
+
   private async doDemux(task: SelfTask, minQueueLength: int32) {
     const avpacket = task.avpacketPool.alloc()
 
-    let ret = await demux.readAVPacket(task.formatContext, avpacket)
+    let ret = await this.readAVPacket(task, avpacket)
 
     if (!ret) {
 
@@ -1000,7 +1106,7 @@ export default class DemuxPipeline extends Pipeline {
     else {
       task.avpacketPool.release(avpacket)
       if (ret !== IOError.END && ret !== IOError.ABORT) {
-        task.controlIPCPort.notify('demuxError', {
+        task.controlIPCPort?.notify('demuxError', {
           code: ret
         })
         logger.error(`demux error, ret: ${ret}, taskId: ${task.taskId}`)
@@ -1123,9 +1229,17 @@ export default class DemuxPipeline extends Pipeline {
   public async seek(taskId: string, timestamp: int64, flags: int32, streamIndex: int32 = -1): Promise<int64> {
     const task = this.tasks.get(taskId)
     if (task) {
+      // the time to look for in this source; what is returned stays on the main timeline (readAVPacket maps it)
+      let sourceTimestamp = timestamp
+      if (task.timeMap && !(flags & AVSeekFlags.BYTE)) {
+        sourceTimestamp = static_cast<int64>(Math.max(
+          0,
+          Math.round(static_cast<double>(timestamp) * task.timeMap.rate + task.timeMap.offset)
+        ))
+      }
       if (task.loop) {
         await task.loop.stopBeforeNextTick()
-        let ret: int32 | int64 = await demux.seek(task.formatContext, streamIndex, timestamp, flags)
+        let ret: int32 | int64 = await demux.seek(task.formatContext, streamIndex, sourceTimestamp, flags)
         if (ret >= 0n) {
           function resetList(list: pointer<AVPacketRef>[]) {
             array.each(list, (avpacket) => {
@@ -1161,8 +1275,12 @@ export default class DemuxPipeline extends Pipeline {
 
           const avpacket = task.avpacketPool.alloc() as pointer<AVPacketRef>
 
+          task.timeMapSkipBefore = task.timeMap && !(flags & AVSeekFlags.BYTE)
+            ? static_cast<double>(timestamp) - TIME_MAP_SEEK_PREROLL
+            : NaN
+
           while (true) {
-            ret = await demux.readAVPacket(task.formatContext, avpacket)
+            ret = await this.readAVPacket(task, avpacket)
             if (ret < 0 || task.cacheAVPackets.has(avpacket.streamIndex)) {
               break
             }
@@ -1194,6 +1312,37 @@ export default class DemuxPipeline extends Pipeline {
             return timestamp
           }
         }
+        else if (task.timeMap) {
+          // a second source that cannot get to that time (past its end, as an external audio shorter than the main
+          // file): it has nothing to play there; without this it would go on from where it was and its packets would
+          // be pulled and dropped up to its end
+          logger.warn(`seek failed, ret: ${ret}, the task ends here, taskId: ${task.taskId}`)
+          const release = (list: pointer<AVPacketRef>[]) => {
+            array.each(list, (avpacket) => {
+              task.avpacketPool.release(avpacket)
+            })
+            list.length = 0
+          }
+          task.cacheAVPackets.forEach(release)
+          task.pendingAVPackets.forEach(release)
+          if (task.stats !== nullptr) {
+            task.cacheAVPackets.forEach((list, streamIndex) => {
+              const type = task.formatContext.streams[streamIndex]?.codecpar.codecType
+              if (type === AVMediaType.AVMEDIA_TYPE_AUDIO) {
+                task.stats.audioPacketQueueLength = 0
+              }
+              else if (type === AVMediaType.AVMEDIA_TYPE_VIDEO) {
+                task.stats.videoPacketQueueLength = 0
+              }
+            })
+          }
+          task.demuxEnded = true
+          task.cacheRequests.forEach((request, streamIndex) => {
+            task.rightIPCPorts.get(streamIndex).reply(request, IOError.END)
+          })
+          task.cacheRequests.clear()
+          return timestamp
+        }
         else {
           task.loop.start()
         }
@@ -1203,7 +1352,7 @@ export default class DemuxPipeline extends Pipeline {
 
         logger.info('seek before demux loop start')
 
-        let ret = await demux.seek(task.formatContext, -1, timestamp, flags)
+        let ret = await demux.seek(task.formatContext, -1, sourceTimestamp, flags)
         if (ret < 0) {
           return ret
         }

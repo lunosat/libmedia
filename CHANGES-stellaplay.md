@@ -6,6 +6,65 @@ The WebAssembly decoders are FFmpeg builds configured with `--enable-gpl --enabl
 GPL-3.0-or-later; their source (FFmpeg from [zhaohappy/FFmpeg](https://github.com/zhaohappy/FFmpeg), branch
 `libmedia7.0`, plus the patches and scripts in this repository) is attached to every release.
 
+## 1.4.0-sp.10 (unreleased)
+
+### External audio: the video of one file with an audio track of another
+
+- **New load option `externalAudio`** (`AVPlayer.load(source, { ext, http, externalAudio: { source, ext, http?,
+  trackIndex, offset, rate } })`) and **`AVPlayer.setExternalAudioTiming(offset, rate)`**. The video (and subtitles)
+  come from the loaded file and one audio track from another file (another release of the same movie or episode),
+  read through its own IO and demux task (url or `CustomIOLoader`, like the main source). `trackIndex` counts the
+  other file's audio tracks only; `tB = tA * rate + offset` in seconds (`rate` 1: same speed; 23.976 / 25 for a PAL
+  speed-up). The timeline, duration, seek and `getStreams` stay those of the loaded file. Its own audio tracks are not
+  listed nor decoded; the other file's audio tracks take their place in `getStreams` (unique ids) and
+  `getSelectedAudioStreamId`/`selectAudio` work with them. Without `externalAudio` nothing changes. Not for live,
+  HLS or DASH (ignored with a warning).
+- **Times are mapped in the demuxer** (`DemuxPipeline`, `DemuxTaskOptions.timeMap`, `setTimeMap`): pts, dts and
+  durations of the other file become `(t - offset) / rate` before anything else sees them; packets before 0 are
+  dropped and a connected packet past the end of the loaded file ends the task. Seek takes and returns times of the
+  loaded file and looks for `max(0, t * rate + offset)`. After a seek, packets of the connected streams ending more than
+  300 ms before the target are skipped (the other file lands on its keyframe before it, seconds earlier with a long
+  GOP: decoding and dropping that audio made it start up to half a second after the picture). A seek the other file
+  cannot do (past its end) ends its task instead of leaving it where it was.
+- **rate other than 1: the audio is not stretched.** It plays at its own speed, and the video renderer's clock runs at
+  `playRate / rate` (about 4.3% faster for a PAL audio on a film), still following the audio clock. MSE is not used in
+  that case (its video cannot change speed); with rate 1 MSE plays the external audio as well.
+- **The other file ending first**: the video goes on without sound and the player ends with the video. Seeking back
+  before its end restarts it. While it has nothing to play, `getAudioClock()` gives NaN (the worklet's leftover anchors
+  pointed up to 24 s away).
+- **`setExternalAudioTiming`** while playing or paused moves only the audio (the video goes on, status unchanged):
+  the time map changes, the other file seeks to the video's time and the audio render is placed there (35-125 ms on the
+  bench). Calls are applied one at a time, in order; one made during a seek or a track change waits for it. After the
+  audio ended, under MSE or before play, a normal seek (or just the reader's position) is used instead.
+- **Cleanup**: `stop`, `destroy` and a new `load` unregister the other file's demux and IO tasks, call `stop()` of its
+  `CustomIOLoader`, and release its control port (`Controller.createDemuxerControlPort`/`destroyDemuxerControlPort`).
+- Without threads (no cross-origin isolation), the worker's stats sync only sends the media types a task feeds
+  (`IODemuxPipeline`), so the second task does not overwrite the main one's video queue.
+
+Measured on the bench (ffmpeg-generated files: a 60 s 720p H.264 one, and other releases with 40 ms beeps at known
+times; `getAudioClock()` against the rendered video time every 100 ms; beeps detected in the output and mapped to
+media time), Chrome and Firefox headless, cross-origin isolated:
+
+- 30 s of play: mean deviation 22-37 ms (standard deviation 13-23, drift under 40 ms/min), as the file alone with its
+  own audio (28-38 ms); 34-45 ms in the 6 s after each live timing change.
+- Every beep heard at its mapped time: MKV AC-3 track 2 of 2 with offset +3 s: -0.6 ms; AVI Xvid + MP3 with offset
+  -2 s, ending at 45 s of a 60 s file: +16 ms (the MP3 encoder delay); PAL MP4 AAC and PAL MKV AC-3 (rate 23.976 / 25):
+  under 0.5 ms mean, 11 ms max. Also with a `CustomIOLoader`, after a timing change while paused and after switching
+  tracks of the other file.
+- Seeks forward, backward, 8 s before the end and after the end: the clock starts 190-240 ms behind and is caught up
+  in 1.2-1.4 s, as the file alone (170-280 ms, 1-1.9 s); with the AVI (10 s GOP) one seek in five started 470 ms
+  behind (2.8 s). Without the post-seek skipping above, 300-500 ms and up to 3.5 s with the long-GOP files.
+- Without cross-origin isolation the video time in the stats is only synced every 500 ms, so this measure is not
+  usable there (the file alone gives the same 280 ms sawtooth, with sp.9 too); the beeps map as above.
+- MSE (rate 1, AVI Xvid + MP3 forced onto MSE): plays, seeks, ends and replays; the sync was not measured (the sound
+  goes through the media element).
+- Unchanged without `externalAudio`: MKV H.264 + AC-3 and AVI Xvid + MP3 alone against sp.9.
+
+**Limitations:** the other file's video is still read (and dropped); seeking an AVI or a Matroska without audio cues
+lands on a video keyframe of that file, read through to the target; the loaded file's own audio tracks cannot be
+selected while an external audio is set (load again without it); MSE is not used with a rate other than 1, and a
+timing change under MSE does a full seek; Safari not tested.
+
 ## 1.4.0-sp.9 (2026-12-10)
 
 ### From upstream (zhaohappy/libmedia after v1.4.0, up to bb7fba4, cherry-picked)

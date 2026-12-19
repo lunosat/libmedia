@@ -50,6 +50,7 @@ import {
   url as urlUtils,
   support,
   restrain,
+  getTimestamp,
   type Data,
   type Fn,
   type PromisePending
@@ -206,6 +207,69 @@ interface ExternalSubtitleTask extends ExternalSubtitle {
   taskId: string
   streamId: int32
   ioloader2DemuxerChannel: MessageChannel
+}
+
+/**
+ * Audio from another file played with the video of the loaded one (for instance the dubbed release of a movie whose
+ * picture is worse). Times map as tB = tA * rate + offset (tA: time of the loaded file, tB: time of this file, in
+ * seconds).
+ */
+export interface ExternalAudio {
+  /**
+   * the other file: url or custom loader
+   */
+  source: string | CustomIOLoader
+  /**
+   * container of the other file (mp4, mkv, avi...), as the ext of load
+   */
+  ext: string
+  /**
+   * http options when source is a url, as in load
+   */
+  http?: AVPlayerLoadOptions['http']
+  /**
+   * index of the track among the audio tracks of the other file (0: its first audio track)
+   */
+  trackIndex: number
+  /**
+   * seconds: time of the other file at the instant 0 of the loaded one; may be negative
+   */
+  offset: number
+  /**
+   * seconds of the other file per second of the loaded one (1: same speed; 23.976 / 25 when the other file is a PAL
+   * speed-up of a film); the audio plays at its own speed and the video follows it
+   */
+  rate: number
+}
+
+interface ExternalAudioTask {
+  taskId: string
+  source: string | CustomIOLoader
+  ioloader2DemuxerChannel: MessageChannel
+  ioIPCPort: IPCPort
+  demuxerControlPort: MessagePort
+  /**
+   * the audio streams of the other file, as listed by getStreams (times on the loaded file's timeline)
+   */
+  streams: AVStreamInterface[]
+  /**
+   * their own start and duration (in their time base)
+   */
+  sourceTimes: Map<AVStreamInterface, { startTime: int64, duration: int64 }>
+  /**
+   * the selected one (trackIndex)
+   */
+  stream: AVStreamInterface
+  offset: number
+  rate: number
+  /**
+   * duration (ms) of the loaded file, the timeline every time is on
+   */
+  duration: double
+  /**
+   * container of the external file
+   */
+  format: AVFormat
 }
 
 export interface DRMSystemOptions {
@@ -410,6 +474,11 @@ export interface AVPlayerLoadOptions {
    * 最大分析时长（秒）用于分析流参数的最大时长，默认 3 秒
    */
   maxProbeDuration?: number
+  /**
+   * play the audio of another file instead of the loaded file's own audio (vod, not dash/hls): the timeline, duration
+   * and seeks stay those of the loaded file; getStreams lists the other file's audio tracks instead of the own ones
+   */
+  externalAudio?: ExternalAudio
 }
 
 export interface AVPlayerPlayOptions {
@@ -704,6 +773,9 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
    * Audio clock value while paused or seeking (NaN when unknown)
    */
   private audioClockHold: number = NaN
+  // set when a seek lands where the external audio has nothing: the buffers still queued from before the seek play
+  // out and must not give a clock (cleared by the next seek)
+  private audioClockMuted: boolean = false
   private gainNode: GainNode
 
   private formatContext: AVFormatContextInterface
@@ -744,6 +816,9 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
   private subtitleRender: SubtitleRender
 
   private externalSubtitleTasks: ExternalSubtitleTask[]
+  private externalAudioTask: ExternalAudioTask
+  private externalAudioTimingQueue: Promise<void> = Promise.resolve()
+  private externalAudioResyncing: Promise<void>
 
   private changingStreamPending: {
     pending: PromisePending
@@ -896,8 +971,14 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
         return true
       }
 
+      if (options.audio && this.externalAudioTask && this.externalAudioTask.rate !== 1) {
+        // MediaSource would place the external audio frames at their moved times, with gaps or overlaps between them
+        logger.warn('disable mse because of external audio with another speed')
+        return false
+      }
+
       const videoStream = this.findBestStream(this.formatContext.streams, AVMediaType.AVMEDIA_TYPE_VIDEO, true)
-      const audioStream = this.findBestStream(this.formatContext.streams, AVMediaType.AVMEDIA_TYPE_AUDIO, true)
+      const audioStream = this.findAudioStream(true)
 
       // 检查音视频在 MediaSource 里面是否支持，不支持的只能使用 wasm 软解了
       if (options.video && videoStream && !getMediaSource().isTypeSupported(getVideoMimeType(videoStream.codecpar))) {
@@ -1212,6 +1293,7 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
   private async replayTo(timestamp: int64) {
 
     let seekedTimestamp = NOPTS_VALUE_BIGINT
+    this.audioClockMuted = false
 
     if (defined(ENABLE_PROTOCOL_DASH) && this.isDash()
       || defined(ENABLE_PROTOCOL_HLS) && this.isHls()
@@ -1231,6 +1313,7 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
     }
     else {
       seekedTimestamp = await AVPlayer.DemuxerThread.seek(this.taskId, timestamp, AVSeekFlags.FRAME)
+      await this.seekExternalAudio(timestamp)
     }
 
     if (this.subtitleRender) {
@@ -1614,6 +1697,447 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
   }
 
   /**
+   * Answers the demuxer's io requests (open, read, write, seek, size) on port from a custom loader, in this thread.
+   */
+  private serveCustomIOLoader(source: CustomIOLoader, port: MessagePort, taskId: string) {
+    const ioIPCPort = new IPCPort(port)
+    ioIPCPort.on(REQUEST, async (request: RpcMessage) => {
+      switch (request.method) {
+        case 'open': {
+          try {
+            const ret = await source.open()
+            if (ret < 0) {
+              logger.error(`custom loader open error, ${ret}, taskId: ${taskId}`)
+              ioIPCPort.reply(request, null, ret)
+              break
+            }
+            ioIPCPort.reply(request, ret)
+          }
+          catch (error) {
+            logger.error(`loader open error, ${error}, taskId: ${taskId}`)
+            ioIPCPort.reply(request, null, error)
+          }
+          break
+        }
+        case 'read': {
+          const pointer = request.params.pointer
+          const length = request.params.length
+          const ioloaderOptions = request.params.ioloaderOptions
+
+          const buffer = AVPlayer.IODemuxProxy ? new Uint8Array(length) : mapSafeUint8Array(pointer, length)
+
+          try {
+            const len = await source.read(buffer, ioloaderOptions)
+            if (len < 0) {
+              ioIPCPort.reply(request, len, null)
+            }
+            else {
+              this.GlobalData.stats.bufferReceiveBytes += static_cast<int64>(len)
+              ioIPCPort.reply(request, AVPlayer.IODemuxProxy ? (buffer as Uint8Array).subarray(0, len) : len, null, AVPlayer.IODemuxProxy ? [buffer.buffer] : null)
+            }
+          }
+          catch (error) {
+            logger.error(`loader read error, ${error}, taskId: ${taskId}`)
+            ioIPCPort.reply(request, errorType.DATA_INVALID)
+          }
+
+          break
+        }
+
+        case 'write': {
+          const pointer = request.params.pointer
+          const length = request.params.length
+
+          assert(pointer)
+          assert(length)
+
+          const buffer = mapSafeUint8Array(pointer, length)
+
+          try {
+            const ret = await source.write(buffer)
+            this.GlobalData.stats.bufferSendBytes += static_cast<int64>(length)
+            ioIPCPort.reply(request, ret)
+          }
+          catch (error) {
+            logger.error(`loader write error, ${error}, taskId: ${taskId}`)
+            ioIPCPort.reply(request, errorType.DATA_INVALID)
+          }
+
+          break
+        }
+
+        case 'seek': {
+          const pos = request.params.pos
+          const ioloaderOptions = request.params.ioloaderOptions
+
+          assert(pos >= 0)
+
+          try {
+            const ret = await source.seek(pos, ioloaderOptions)
+            if (ret < 0) {
+              logger.error(`custom loader seek error, ${ret}, taskId: ${taskId}`)
+              ioIPCPort.reply(request, null, ret)
+              break
+            }
+            ioIPCPort.reply(request, ret)
+          }
+          catch (error) {
+            logger.error(`loader seek error, ${error}, taskId: ${taskId}`)
+            ioIPCPort.reply(request, null, error)
+          }
+          break
+        }
+
+        case 'size': {
+          ioIPCPort.reply(request, await source.size())
+          break
+        }
+      }
+    })
+    return ioIPCPort
+  }
+
+  /**
+   * Times of an external audio stream on the loaded file's timeline: (t - offset) / rate, in its own time base.
+   */
+  private mapExternalAudioTimes(task: ExternalAudioTask) {
+    task.streams.forEach((stream) => {
+      const source = task.sourceTimes.get(stream)
+      const offset = task.offset * stream.timeBase.den / stream.timeBase.num
+      let start = 0
+      if (source.startTime !== NOPTS_VALUE_BIGINT) {
+        start = (static_cast<double>(source.startTime) - offset) / task.rate
+        stream.startTime = static_cast<int64>(Math.max(0, Math.round(start)))
+      }
+      if (source.duration > 0n) {
+        const end = ((source.startTime !== NOPTS_VALUE_BIGINT ? static_cast<double>(source.startTime) : 0)
+          + static_cast<double>(source.duration) - offset) / task.rate
+        stream.duration = static_cast<int64>(Math.max(0, Math.round(end - Math.max(start, 0))))
+      }
+    })
+  }
+
+  /**
+   * Opens the external audio file (a second io + demux task, its packets moved onto this file's timeline by the
+   * demuxer) and puts its audio streams in place of this file's own.
+   */
+  private async loadExternalAudio(externalAudio: ExternalAudio) {
+    if (!externalAudio.source) {
+      logger.fatal('external audio must has source')
+    }
+    if (!(externalAudio.rate > 0) || !Number.isFinite(externalAudio.offset)) {
+      logger.fatal(`invalid external audio timing, offset: ${externalAudio.offset}, rate: ${externalAudio.rate}`)
+    }
+
+    // the duration of this file, without the other file's streams: every time stays on its timeline
+    const duration = static_cast<double>(this.getDuration())
+
+    const task: ExternalAudioTask = {
+      taskId: generateUUID(),
+      source: externalAudio.source,
+      ioloader2DemuxerChannel: createMessageChannel(this.options.enableWorker),
+      ioIPCPort: null,
+      demuxerControlPort: this.controller.createDemuxerControlPort(),
+      streams: [],
+      sourceTimes: new Map(),
+      stream: null,
+      offset: externalAudio.offset,
+      rate: externalAudio.rate,
+      duration,
+      format: AVFormat.UNKNOWN
+    }
+    // set first, so that stop() releases whatever gets registered below if something fails
+    this.externalAudioTask = task
+
+    let flags = 0
+    let ret = 0
+    const source = externalAudio.source
+    const ext = externalAudio.ext || (is.string(source) ? '' : (source as CustomIOLoader).ext)
+
+    if (is.string(source)) {
+      flags |= IOFlags.NETWORK
+      const { info, type } = await analyzeUrlIOLoader(source as string, ext, externalAudio.http)
+      ret = await AVPlayer.IOThread.registerTask
+        .transfer(task.ioloader2DemuxerChannel.port1)
+        .invoke({
+          type,
+          info: {
+            ...info,
+            httpOptions: externalAudio.http
+          },
+          range: {
+            from: -1,
+            to: -1
+          },
+          taskId: task.taskId,
+          options: {
+            isLive: false
+          },
+          rightPort: task.ioloader2DemuxerChannel.port1,
+          stats: addressof(this.GlobalData.stats)
+        })
+    }
+    else if (source instanceof CustomIOLoader) {
+      flags |= source.flags || 0
+      task.ioIPCPort = this.serveCustomIOLoader(source, task.ioloader2DemuxerChannel.port1, task.taskId)
+    }
+    else {
+      logger.fatal('invalid external audio source')
+    }
+
+    if (ret < 0) {
+      logger.fatal(`register external audio io task failed, ret: ${ret}, taskId: ${task.taskId}`)
+    }
+
+    await AVPlayer.DemuxerThread.registerTask
+      .transfer(task.ioloader2DemuxerChannel.port2, task.demuxerControlPort)
+      .invoke({
+        taskId: task.taskId,
+        leftPort: task.ioloader2DemuxerChannel.port2,
+        controlPort: task.demuxerControlPort,
+        format: Ext2Format[ext],
+        stats: addressof(this.GlobalData.stats),
+        isLive: false,
+        flags,
+        timeMap: {
+          offset: task.offset * 1000,
+          rate: task.rate,
+          end: duration
+        },
+        avpacketList: addressof(this.GlobalData.avpacketList),
+        avpacketListMutex: addressof(this.GlobalData.avpacketListMutex)
+      })
+
+    ret = await AVPlayer.DemuxerThread.openStream(task.taskId)
+    if (ret < 0) {
+      logger.fatal(`open external audio failed, ret: ${ret}, taskId: ${task.taskId}`)
+    }
+    const formatContext = await AVPlayer.DemuxerThread.analyzeStreams(task.taskId)
+    if (is.number(formatContext)) {
+      logger.fatal(`analyze external audio failed, ret: ${formatContext}, taskId: ${task.taskId}`)
+      return
+    }
+
+    task.format = formatContext.format
+    task.streams = formatContext.streams.filter((stream) => stream.codecpar.codecType === AVMediaType.AVMEDIA_TYPE_AUDIO)
+    task.stream = task.streams[externalAudio.trackIndex || 0]
+    if (!task.stream) {
+      logger.fatal(`external audio has no audio track ${externalAudio.trackIndex} (${task.streams.length} audio tracks), taskId: ${task.taskId}`)
+    }
+    task.streams.forEach((stream) => {
+      task.sourceTimes.set(stream, { startTime: stream.startTime, duration: stream.duration })
+    })
+    this.mapExternalAudioTimes(task)
+
+    this.formatContext.streams = this.formatContext.streams
+      .filter((stream) => stream.codecpar.codecType !== AVMediaType.AVMEDIA_TYPE_AUDIO)
+      .concat(task.streams)
+
+    // place the reader at the time 0 of this file (the other file may start long before it)
+    await AVPlayer.DemuxerThread.seek(task.taskId, 0n, AVSeekFlags.FRAME, this.getExternalAudioSeekIndex())
+
+    logger.info(`external audio loaded, track ${externalAudio.trackIndex} of ${task.streams.length} (stream ${task.stream.index}), offset: ${task.offset}s, rate: ${task.rate}, taskId: ${task.taskId}\n` + dump([formatContext], [{
+      from: is.string(source) ? source as string : (source as CustomIOLoader).name,
+      tag: 'Input',
+      isLive: false
+    }]))
+  }
+
+  /**
+   * The demux task that carries the audio: the external audio file's when there is one.
+   */
+  private getAudioTaskId() {
+    return this.externalAudioTask ? this.externalAudioTask.taskId : this.taskId
+  }
+
+  /**
+   * Speed of the video renderer's own clock. With an external audio at another speed (rate != 1) the audio plays at
+   * its own speed, so the loaded file's timeline runs 1 / rate times as fast: the video clock goes along instead of
+   * being pulled by the audio clock all the time (and keeps that speed where the external audio has nothing).
+   */
+  private getVideoPlayRate() {
+    if (this.externalAudioTask && this.selectedAudioStream) {
+      return this.playRate / this.externalAudioTask.rate
+    }
+    return this.playRate
+  }
+
+  /**
+   * The audio stream to play: the chosen track of the external audio file, if any.
+   */
+  private findAudioStream(isMSE: boolean = false) {
+    if (this.externalAudioTask) {
+      return this.externalAudioTask.stream
+    }
+    return this.findBestStream(this.formatContext.streams, AVMediaType.AVMEDIA_TYPE_AUDIO, isMSE)
+  }
+
+  /**
+   * The stream the external file seeks on. MP4 indexes every audio frame: seeking on the audio lands right at the time,
+   * where seeking on the video lands on the keyframe before it (seconds of audio to read and drop: after a seek the
+   * audio would start later than the video). Matroska usually has cues for the video only, and seeking an AVI on its
+   * audio stream gives the following packets wrong times (measured 0.1 to 0.5 s off with MP3): the default for them
+   * (video, else audio).
+   */
+  private getExternalAudioSeekIndex() {
+    const task = this.externalAudioTask
+    if (task && task.format === AVFormat.ISOBMFF) {
+      return (this.selectedAudioStream && task.streams.includes(this.selectedAudioStream) ? this.selectedAudioStream : task.stream).index
+    }
+    return -1
+  }
+
+  private async seekExternalAudio(timestamp: int64) {
+    if (this.externalAudioTask && this.selectedAudioStream) {
+      const begin = getTimestamp()
+      const ret = await AVPlayer.DemuxerThread.seek(this.externalAudioTask.taskId, timestamp, AVSeekFlags.FRAME, this.getExternalAudioSeekIndex())
+      if (ret < 0n) {
+        logger.warn(`external audio seek failed, code: ${ret}, taskId: ${this.externalAudioTask.taskId}`)
+      }
+      else {
+        logger.info(`external audio seeked to ${timestamp}ms (first packet at ${ret}ms) in ${getTimestamp() - begin}ms, taskId: ${this.externalAudioTask.taskId}`)
+      }
+    }
+  }
+
+  private async unloadExternalAudio(seeking: boolean) {
+    const task = this.externalAudioTask
+    if (!task) {
+      return
+    }
+    this.externalAudioTask = null
+    if (AVPlayer.DemuxerThread) {
+      if (seeking) {
+        await AVPlayer.DemuxerThread.stop(task.taskId)
+      }
+      await AVPlayer.DemuxerThread.unregisterTask(task.taskId)
+    }
+    if (AVPlayer.IOThread && is.string(task.source)) {
+      await AVPlayer.IOThread.unregisterTask(task.taskId)
+    }
+    if (task.ioIPCPort) {
+      await (task.source as CustomIOLoader).stop().catch((error) => {
+        logger.error(`stop external audio custom ioloader error, ${error}`)
+      })
+      task.ioIPCPort.destroy()
+      task.ioIPCPort = null
+    }
+    if (this.controller) {
+      this.controller.destroyDemuxerControlPort(task.demuxerControlPort)
+    }
+    logger.info(`external audio unloaded, taskId: ${task.taskId}`)
+  }
+
+  /**
+   * Changes the timing of the external audio (load option externalAudio) while it plays: tB = tA * rate + offset,
+   * in seconds. The audio is placed again at the current time; the video goes on.
+   *
+   * @param offset seconds: time of the external audio file at the instant 0 of the loaded one
+   * @param rate seconds of the external audio file per second of the loaded one
+   */
+  public async setExternalAudioTiming(offset: number, rate: number) {
+    // one change at a time, in the order they are made (a delay control may send many)
+    const run = () => this.applyExternalAudioTiming(offset, rate)
+    const next = this.externalAudioTimingQueue.then(run, run)
+    this.externalAudioTimingQueue = next.catch(() => {})
+    return next
+  }
+
+  private async applyExternalAudioTiming(offset: number, rate: number) {
+    if (!this.externalAudioTask) {
+      logger.warn(`setExternalAudioTiming without external audio, taskId: ${this.taskId}`)
+      return
+    }
+    if (!(rate > 0) || !Number.isFinite(offset)) {
+      logger.error(`invalid external audio timing, offset: ${offset}, rate: ${rate}, taskId: ${this.taskId}`)
+      return
+    }
+
+    // a seek or a track change on the way: change the times after it, so that it does not keep the old ones
+    const waitStart = getTimestamp()
+    while ((this.status === AVPlayerStatus.SEEKING || this.status === AVPlayerStatus.CHANGING)
+      && getTimestamp() - waitStart < 10000
+    ) {
+      await new Sleep(0.02)
+    }
+
+    const task = this.externalAudioTask
+    if (!task || offset === task.offset && rate === task.rate) {
+      return
+    }
+
+    logger.info(`call setExternalAudioTiming, offset: ${offset}s, rate: ${rate}, status: ${this.status}, taskId: ${this.taskId}`)
+
+    task.offset = offset
+    task.rate = rate
+    this.mapExternalAudioTimes(task)
+    await AVPlayer.DemuxerThread.setTimeMap(task.taskId, offset * 1000, rate, task.duration)
+    if (this.videoDecoder2VideoRenderChannel && !this.useMSE) {
+      this.VideoRenderThread.setPlayRate(this.taskId, this.getVideoPlayRate())
+    }
+
+    if (this.status === AVPlayerStatus.LOADED) {
+      // not playing yet: only place the reader
+      await AVPlayer.DemuxerThread.seek(task.taskId, this.seekedTimestamp >= 0n ? this.seekedTimestamp : 0n, AVSeekFlags.FRAME, this.getExternalAudioSeekIndex())
+    }
+    else if ((this.status === AVPlayerStatus.PLAYED || this.status === AVPlayerStatus.PAUSED)
+      && this.selectedAudioStream
+    ) {
+      if (this.useMSE
+        || this.audioEnded
+        || !this.audioDecoder2AudioRenderChannel
+        || await AVPlayer.AudioRenderThread.isEnd(this.taskId)
+      ) {
+        // the whole seek also restarts an audio that had ended (under MSE the stats have no video time)
+        await this.seek(this.selectedVideoStream && !this.useMSE ? this.GlobalData.stats.videoCurrentTime : this.currentTime)
+      }
+      else {
+        let resolve: () => void
+        this.externalAudioResyncing = new Promise((r) => {
+          resolve = r
+        })
+        try {
+          await this.resyncExternalAudio()
+        }
+        finally {
+          this.externalAudioResyncing = null
+          resolve()
+        }
+      }
+    }
+    // ended: replayTo seeks it again
+  }
+
+  /**
+   * Places the external audio again at the time the video is at, without touching the video. The player's status
+   * does not change (seek waits for it to finish).
+   */
+  private async resyncExternalAudio() {
+    const task = this.externalAudioTask
+    this.holdAudioClock(NaN)
+
+    const paused = this.status === AVPlayerStatus.PAUSED
+    const videoTime = () => this.selectedVideoStream ? this.GlobalData.stats.videoCurrentTime : this.currentTime
+
+    const begin = getTimestamp()
+    const base = videoTime()
+
+    await AVPlayer.AudioRenderThread.beforeSeek(this.taskId)
+    await AVPlayer.DemuxerThread.seek(task.taskId, base, AVSeekFlags.FRAME, this.getExternalAudioSeekIndex())
+    await AVPlayer.AudioDecoderThread.resetTask(this.taskId)
+
+    // where the video is now (the stats may lag behind without threads: count the time spent here as well)
+    let target = base
+    if (!paused) {
+      target = bigint.max(videoTime(), base + static_cast<int64>(Math.round((getTimestamp() - begin) * this.getVideoPlayRate())))
+    }
+    await AVPlayer.AudioRenderThread.syncSeekTime(this.taskId, target)
+    await AVPlayer.AudioRenderThread.afterSeek(this.taskId, target)
+
+    logger.info(`external audio placed at ${target}ms in ${getTimestamp() - begin}ms, taskId: ${this.taskId}`)
+  }
+
+  /**
    * 加载媒体源，分析流信息
    * 
    * @param source 媒体源，支持 url、File 和自定义 CustomIOLoader
@@ -1730,100 +2254,7 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
     else if (source instanceof CustomIOLoader) {
       flags |= source.flags || 0
       this.ext = source.ext
-      this.ioIPCPort = new IPCPort(this.ioloader2DemuxerChannel.port1)
-      this.ioIPCPort.on(REQUEST, async (request: RpcMessage) => {
-        switch (request.method) {
-          case 'open': {
-            try {
-              const ret = await source.open()
-              if (ret < 0) {
-                logger.error(`custom loader open error, ${ret}, taskId: ${this.taskId}`)
-                this.ioIPCPort.reply(request, null, ret)
-                break
-              }
-              this.ioIPCPort.reply(request, ret)
-            }
-            catch (error) {
-              logger.error(`loader open error, ${error}, taskId: ${this.taskId}`)
-              this.ioIPCPort.reply(request, null, error)
-            }
-            break
-          }
-          case 'read': {
-            const pointer = request.params.pointer
-            const length = request.params.length
-            const ioloaderOptions = request.params.ioloaderOptions
-
-            const buffer = AVPlayer.IODemuxProxy ? new Uint8Array(length) : mapSafeUint8Array(pointer, length)
-
-            try {
-              const len = await source.read(buffer, ioloaderOptions)
-              if (len < 0) {
-                this.ioIPCPort.reply(request, len, null)
-              }
-              else {
-                this.GlobalData.stats.bufferReceiveBytes += static_cast<int64>(len)
-                this.ioIPCPort.reply(request, AVPlayer.IODemuxProxy ? (buffer as Uint8Array).subarray(0, len) : len, null, AVPlayer.IODemuxProxy ? [buffer.buffer] : null)
-              }
-            }
-            catch (error) {
-              logger.error(`loader read error, ${error}, taskId: ${this.taskId}`)
-              this.ioIPCPort.reply(request, errorType.DATA_INVALID)
-            }
-
-            break
-          }
-
-          case 'write': {
-            const pointer = request.params.pointer
-            const length = request.params.length
-
-            assert(pointer)
-            assert(length)
-
-            const buffer = mapSafeUint8Array(pointer, length)
-
-            try {
-              const ret = await source.write(buffer)
-              this.GlobalData.stats.bufferSendBytes += static_cast<int64>(length)
-              this.ioIPCPort.reply(request, ret)
-            }
-            catch (error) {
-              logger.error(`loader write error, ${error}, taskId: ${this.taskId}`)
-              this.ioIPCPort.reply(request, errorType.DATA_INVALID)
-            }
-
-            break
-          }
-
-          case 'seek': {
-            const pos = request.params.pos
-            const ioloaderOptions = request.params.ioloaderOptions
-
-            assert(pos >= 0)
-
-            try {
-              const ret = await source.seek(pos, ioloaderOptions)
-              if (ret < 0) {
-                logger.error(`custom loader seek error, ${ret}, taskId: ${this.taskId}`)
-                this.ioIPCPort.reply(request, null, ret)
-                break
-              }
-              this.ioIPCPort.reply(request, ret)
-            }
-            catch (error) {
-              logger.error(`loader seek error, ${error}, taskId: ${this.taskId}`)
-              this.ioIPCPort.reply(request, null, error)
-            }
-            break
-          }
-
-          case 'size': {
-            this.ioIPCPort.reply(request, await source.size())
-            break
-          }
-        }
-      })
+      this.ioIPCPort = this.serveCustomIOLoader(source, this.ioloader2DemuxerChannel.port1, this.taskId)
     }
     else {
       logger.fatal('invalid source')
@@ -2008,7 +2439,16 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
       }
     }
 
-    formatContext.streams.forEach((stream) => {
+    if (options.externalAudio) {
+      if (this.isLive_ || this.isHls() || this.isDash()) {
+        logger.warn(`external audio is only for files (vod), ignored, taskId: ${this.taskId}`)
+      }
+      else {
+        await this.loadExternalAudio(options.externalAudio)
+      }
+    }
+
+    this.formatContext.streams.forEach((stream) => {
       if (stream.codecpar.codecType === AVMediaType.AVMEDIA_TYPE_AUDIO) {
         this.GlobalData.stats.audiocodec = getAudioCodec(stream.codecpar)
       }
@@ -2124,7 +2564,7 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
       await AVPlayer.startMSEPipeline(this.options.enableWorker)
 
       const videoStream = this.findBestStream(this.formatContext.streams, AVMediaType.AVMEDIA_TYPE_VIDEO, true)
-      const audioStream = this.findBestStream(this.formatContext.streams, AVMediaType.AVMEDIA_TYPE_AUDIO, true)
+      const audioStream = this.findAudioStream(true)
 
       let hasVideo = false
 
@@ -2256,7 +2696,7 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
 
         await AVPlayer.DemuxerThread.connectStreamTask
           .transfer(this.demuxer2AudioDecoderChannel.port1)
-          .invoke(this.taskId, audioStream.index, this.demuxer2AudioDecoderChannel.port1)
+          .invoke(this.getAudioTaskId(), audioStream.index, this.demuxer2AudioDecoderChannel.port1)
         await AVPlayer.MSEThread.addStream.transfer(this.demuxer2AudioDecoderChannel.port2)
           .invoke(
             this.taskId,
@@ -2319,7 +2759,7 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
     let videoStartTime: int64 = 0n
 
     let videoStream = this.findBestStream(this.formatContext.streams, AVMediaType.AVMEDIA_TYPE_VIDEO)
-    let audioStream = this.findBestStream(this.formatContext.streams, AVMediaType.AVMEDIA_TYPE_AUDIO)
+    let audioStream = this.findAudioStream()
 
     if (!videoStream && !audioStream) {
       logger.fatal('not has any stream to play')
@@ -2466,7 +2906,7 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
 
       await AVPlayer.DemuxerThread.connectStreamTask
         .transfer(this.demuxer2AudioDecoderChannel.port1)
-        .invoke(this.taskId, audioStream.index, this.demuxer2AudioDecoderChannel.port1)
+        .invoke(this.getAudioTaskId(), audioStream.index, this.demuxer2AudioDecoderChannel.port1)
 
       const audioStreams = this.formatContext.streams.filter((stream) => {
         return stream.codecpar.codecType === AVMediaType.AVMEDIA_TYPE_AUDIO
@@ -2474,7 +2914,7 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
       if (audioStreams.length > 1) {
         for (let i = 0; i < audioStreams.length; i++) {
           if (audioStreams[i] !== audioStream) {
-            await AVPlayer.DemuxerThread.addPendingStream(this.taskId, audioStreams[i].index)
+            await AVPlayer.DemuxerThread.addPendingStream(this.getAudioTaskId(), audioStreams[i].index)
           }
         }
       }
@@ -2571,7 +3011,7 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
         })
 
       this.videoEnded = false
-      this.VideoRenderThread.setPlayRate(this.taskId, this.playRate)
+      this.VideoRenderThread.setPlayRate(this.taskId, this.getVideoPlayRate())
     }
     if (this.audioDecoder2AudioRenderChannel) {
 
@@ -2705,6 +3145,7 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
     // 这种情况下可视为音频和视频本身就是独立的，各自播放
     if (this.videoDecoder2VideoRenderChannel
       && this.audioDecoder2AudioRenderChannel
+      && !this.externalAudioTask
       && bigint.abs(videoStartTime - audioStartTime) > 10000n
     ) {
       this.controller.setEnableAudioVideoSync(false)
@@ -2839,6 +3280,9 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
     }
     if (!this.subTaskId || this.selectedAudioStream) {
       promises.push(AVPlayer.DemuxerThread.startDemux(this.taskId, this.isLive_, minQueueLength))
+    }
+    if (this.externalAudioTask && this.selectedAudioStream) {
+      promises.push(AVPlayer.DemuxerThread.startDemux(this.externalAudioTask.taskId, false, minQueueLength))
     }
     if ((defined(ENABLE_PROTOCOL_DASH) || defined(ENABLE_PROTOCOL_HLS)) && this.subTaskId && this.selectedVideoStream) {
       promises.push(AVPlayer.DemuxerThread.startDemux(this.subTaskId, this.isLive_, minQueueLength))
@@ -3037,6 +3481,7 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
     }
     else {
       seekedTimestamp = await AVPlayer.DemuxerThread.seek(this.taskId, timestamp, AVSeekFlags.FRAME, streamIndex)
+      await this.seekExternalAudio(timestamp)
     }
 
     if ((defined(ENABLE_PROTOCOL_DASH) || defined(ENABLE_PROTOCOL_HLS)) && this.subtitleTaskId && this.selectedSubtitleStream) {
@@ -3149,10 +3594,27 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
       return
     }
 
+    if (this.externalAudioResyncing) {
+      // the external audio is being placed again (setExternalAudioTiming): seek after it
+      await this.externalAudioResyncing
+      const status = this.status as AVPlayerStatus
+      if (status === AVPlayerStatus.SEEKING) {
+        logger.warn(`player is seeking now, taskId: ${this.taskId}`)
+        return
+      }
+      if (status === AVPlayerStatus.STOPPED
+        || status === AVPlayerStatus.DESTROYING
+        || status === AVPlayerStatus.DESTROYED
+      ) {
+        return
+      }
+    }
+
     if (!this.isLive_) {
       this.lastStatus = this.status
       this.status = AVPlayerStatus.SEEKING
       this.holdAudioClock(NaN)
+      this.audioClockMuted = false
 
       this.fire(eventType.SEEKING)
 
@@ -3161,7 +3623,8 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
       if (this.selectedVideoStream && !this.isAttachmentPicture(this.selectedVideoStream)) {
         streamIndex = this.selectedVideoStream.index
       }
-      else if (this.selectedAudioStream) {
+      // (an external audio stream is not in this file)
+      else if (this.selectedAudioStream && !this.externalAudioTask) {
         streamIndex = this.selectedAudioStream.index
       }
       if (this.lastStatus === AVPlayerStatus.ENDED) {
@@ -3194,6 +3657,16 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
               await AVPlayer.AudioRenderThread.fakePlay(this.taskId)
             }
           }
+        }
+        else if (this.externalAudioTask
+          && !this.audioEnded
+          && this.audioDecoder2AudioRenderChannel
+          && await AVPlayer.AudioRenderThread.isEnd(this.taskId)
+        ) {
+          // the external audio has nothing at the new time (it ends before): drop the clock of what played before
+          // the seek, the video goes on by itself
+          this.holdAudioClock(NaN)
+          this.audioClockMuted = true
         }
         this.status = this.lastStatus
         this.fire(eventType.SEEKED)
@@ -3274,6 +3747,10 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
    */
   public getDuration() {
     if (!this.isLive_) {
+      if (this.externalAudioTask) {
+        // the loaded file's: the external audio is cut at its end
+        return static_cast<int64>(this.externalAudioTask.duration)
+      }
       let max = 0n
       this.formatContext.streams.forEach((stream) => {
         if (stream.codecpar.codecType === AVMediaType.AVMEDIA_TYPE_AUDIO
@@ -3332,6 +3809,9 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
 
     if (this.status === AVPlayerStatus.SEEKING && AVPlayer.DemuxerThread) {
       await AVPlayer.DemuxerThread.stop(this.taskId)
+      if (this.externalAudioTask) {
+        await AVPlayer.DemuxerThread.stop(this.externalAudioTask.taskId)
+      }
       if ((defined(ENABLE_PROTOCOL_DASH) || defined(ENABLE_PROTOCOL_HLS)) && this.subTaskId) {
         await AVPlayer.DemuxerThread.stop(this.subTaskId)
       }
@@ -3367,6 +3847,7 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
     if (AVPlayer.IOThread) {
       await AVPlayer.IOThread.unregisterTask(this.taskId)
     }
+    await this.unloadExternalAudio(this.status === AVPlayerStatus.SEEKING)
     if (this.ioIPCPort) {
       await (this.source as CustomIOLoader).stop().catch((error) => {
         logger.error(`stop custom ioloader error, ${error}`)
@@ -3431,6 +3912,7 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
     this.subTaskId = ''
     this.subtitleTaskId = ''
     this.seekedTimestamp = NOPTS_VALUE_BIGINT
+    this.audioClockMuted = false
 
     this.statsController.stop()
     if (this.jitterBufferController) {
@@ -3471,7 +3953,7 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
       }
       else {
         AVPlayer.AudioRenderThread?.setPlayTempo(this.taskId, this.playRate)
-        this.VideoRenderThread?.setPlayRate(this.taskId, this.playRate)
+        this.VideoRenderThread?.setPlayRate(this.taskId, this.getVideoPlayRate())
         this.VideoDecoderThread?.setPlayRate(this.taskId, this.playRate)
       }
       logger.info(`player call setPlaybackRate, set ${this.playRate}, taskId: ${this.taskId}`)
@@ -4156,7 +4638,7 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
             }
             await this.doSeek(this.currentTime, seekStreamId, {
               onBeforeSeek: async () => {
-                await AVPlayer.DemuxerThread.changeConnectStream(this.taskId, stream.index, this.selectedAudioStream.index)
+                await AVPlayer.DemuxerThread.changeConnectStream(this.getAudioTaskId(), stream.index, this.selectedAudioStream.index)
                 await AVPlayer.MSEThread.reAddStream(this.taskId, stream.index, serializeAVCodecParameters(stream.codecpar), stream.timeBase, stream.metadata, stream.startTime)
               }
             })
@@ -4167,7 +4649,7 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
               logger.fatal(`select audio stream(${stream.index}) not support`)
             }
             await AVPlayer.AudioDecoderThread.beforeReopenDecoder(this.taskId)
-            await AVPlayer.DemuxerThread.changeConnectStream(this.taskId, stream.index, this.selectedAudioStream.index, true, true)
+            await AVPlayer.DemuxerThread.changeConnectStream(this.getAudioTaskId(), stream.index, this.selectedAudioStream.index, true, true)
             await AVPlayer.AudioDecoderThread.reopenDecoder(
               this.taskId,
               serializeAVCodecParameters(stream.codecpar),
@@ -4194,12 +4676,15 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
           }
         }
         else {
-          await AVPlayer.DemuxerThread.changeConnectStream(this.taskId, stream.index, this.selectedAudioStream.index, false)
+          await AVPlayer.DemuxerThread.changeConnectStream(this.getAudioTaskId(), stream.index, this.selectedAudioStream.index, false)
         }
 
         logger.info(`changed selected audio stream, from ${this.selectedAudioStream.id} to ${stream.id}, taskId: ${this.taskId}`)
 
         this.selectedAudioStream = stream
+        if (this.externalAudioTask) {
+          this.externalAudioTask.stream = stream
+        }
 
         this.status = this.lastStatus
         this.fire(eventType.CHANGED, [AVMediaType.AVMEDIA_TYPE_AUDIO, stream.id, lastSelectStreamId])
@@ -4368,7 +4853,7 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
   private onAudioClock(pts: number, time: number, offset: number, length: number) {
     const sampleRate = AVPlayer.audioContext?.sampleRate
     // NOPTS_VALUE (a buffer without a timestamp) arrives as a huge negative number: not a time
-    if (!(pts === pts) || !sampleRate || Math.abs(pts) > 1e12) {
+    if (!(pts === pts) || !sampleRate || Math.abs(pts) > 1e12 || this.audioClockMuted) {
       return
     }
     const rate = this.playRate

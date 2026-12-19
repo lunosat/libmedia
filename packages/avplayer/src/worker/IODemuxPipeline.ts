@@ -7,6 +7,8 @@
  *
  * 此文件是 libmedia 的一部分
  * This file is part of libmedia.
+ *
+ * Modified for StellaPlay (https://github.com/lunosat/libmedia), 2026-12; see CHANGES-stellaplay.md
  * 
  * libmedia 是自由软件；您可以根据 GNU Lesser General Public License（GNU LGPL）3.1
  * 或任何其更新的版本条款重新分发或修改它
@@ -108,13 +110,32 @@ export default class IODemuxPipeline {
         if (!task) {
           return
         }
-        if (task.formatContext.getStreamByMediaType(AVMediaType.AVMEDIA_TYPE_AUDIO)) {
+        // only the media types this task feeds: a second task of the same player (external audio) shares the stats
+        // and must not overwrite the other task's queues with its own unconnected streams
+        let hasAudio = false
+        let hasVideo = false
+        if (task.cacheAVPackets.size) {
+          task.cacheAVPackets.forEach((list, streamIndex) => {
+            const stream = task.formatContext.getStreamByIndex(streamIndex)
+            if (stream?.codecpar.codecType === AVMediaType.AVMEDIA_TYPE_AUDIO) {
+              hasAudio = true
+            }
+            else if (stream?.codecpar.codecType === AVMediaType.AVMEDIA_TYPE_VIDEO) {
+              hasVideo = true
+            }
+          })
+        }
+        else {
+          hasAudio = !!task.formatContext.getStreamByMediaType(AVMediaType.AVMEDIA_TYPE_AUDIO)
+          hasVideo = !!task.formatContext.getStreamByMediaType(AVMediaType.AVMEDIA_TYPE_VIDEO)
+        }
+        if (hasAudio) {
           data.audioPacketQueueLength = stats.audioPacketQueueLength
           data.audioPacketCount = stats.audioPacketCount
           data.audioPacketBytes = stats.audioPacketBytes
           data.audioEncodeFramerate = stats.audioEncodeFramerate
         }
-        if (task.formatContext.getStreamByMediaType(AVMediaType.AVMEDIA_TYPE_VIDEO)) {
+        if (hasVideo) {
           data.videoPacketQueueLength = stats.videoPacketQueueLength
           data.videoPacketCount = stats.videoPacketCount
           data.videoPacketBytes = stats.videoPacketBytes
