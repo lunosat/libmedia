@@ -6,6 +6,17 @@ The WebAssembly decoders are FFmpeg builds configured with `--enable-gpl --enabl
 GPL-3.0-or-later; their source (FFmpeg from [zhaohappy/FFmpeg](https://github.com/zhaohappy/FFmpeg), branch
 `libmedia7.0`, plus the patches and scripts in this repository) is attached to every release.
 
+## 1.4.0-sp.11 (2026-12-20)
+
+### External audio: a seek before play() moves the other file too
+
+- `seek()` made after `load()` and before `play()` (how a player starts at a saved position) skipped the external
+  audio: no audio stream is selected before `play()`, and the external seek required one. The other file stayed at its
+  time 0 and `play()` demuxed it from there, dropping every packet up to the video's time. With a remote source the
+  whole file up to that point was downloaded first: about 380 MB and minutes over a slow link for a 425 MB MP4 opened
+  at 40 min, with the picture frozen meanwhile. The external seek now runs whenever an external audio is loaded.
+- The seek of the loaded file and the one of the external audio now run at the same time (each has its own IO).
+
 ## 1.4.0-sp.10 (2026-12-18)
 
 ### External audio: the video of one file with an audio track of another

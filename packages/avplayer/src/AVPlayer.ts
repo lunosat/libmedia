@@ -1312,8 +1312,11 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
       }
     }
     else {
-      seekedTimestamp = await AVPlayer.DemuxerThread.seek(this.taskId, timestamp, AVSeekFlags.FRAME)
-      await this.seekExternalAudio(timestamp)
+      // the other file is read through its own IO: both seeks go at once
+      seekedTimestamp = (await Promise.all([
+        AVPlayer.DemuxerThread.seek(this.taskId, timestamp, AVSeekFlags.FRAME),
+        this.seekExternalAudio(timestamp)
+      ]))[0]
     }
 
     if (this.subtitleRender) {
@@ -1988,7 +1991,10 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
   }
 
   private async seekExternalAudio(timestamp: int64) {
-    if (this.externalAudioTask && this.selectedAudioStream) {
+    // Also before play(), when no audio stream is selected yet: a seek to the start time made then must move the
+    // other file too, or play() demuxes it from 0 and drops every packet up to the video's time (with a remote
+    // source, the whole file up to there is downloaded first)
+    if (this.externalAudioTask) {
       const begin = getTimestamp()
       const ret = await AVPlayer.DemuxerThread.seek(this.externalAudioTask.taskId, timestamp, AVSeekFlags.FRAME, this.getExternalAudioSeekIndex())
       if (ret < 0n) {
@@ -3480,8 +3486,10 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
       }
     }
     else {
-      seekedTimestamp = await AVPlayer.DemuxerThread.seek(this.taskId, timestamp, AVSeekFlags.FRAME, streamIndex)
-      await this.seekExternalAudio(timestamp)
+      seekedTimestamp = (await Promise.all([
+        AVPlayer.DemuxerThread.seek(this.taskId, timestamp, AVSeekFlags.FRAME, streamIndex),
+        this.seekExternalAudio(timestamp)
+      ]))[0]
     }
 
     if ((defined(ENABLE_PROTOCOL_DASH) || defined(ENABLE_PROTOCOL_HLS)) && this.subtitleTaskId && this.selectedSubtitleStream) {
