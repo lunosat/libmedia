@@ -175,6 +175,8 @@ type SelfTask = AudioRenderTaskOptions & {
   stopping: boolean
   seekSync: () => void
   receivePCMSync: () => void
+  // 下一帧还没到播放时间，正在输出静音
+  silent: boolean
 
   paddingAVFrame: pointer<AVFrameRef>
 
@@ -247,6 +249,7 @@ export default class AudioRenderPipeline extends Pipeline {
       pausing: false,
       stopping: false,
       seekSync: null,
+      silent: false,
       receivePCMSync: null,
 
       paddingAVFrame: nullptr,
@@ -623,7 +626,8 @@ export default class AudioRenderPipeline extends Pipeline {
 
           const diff = task.currentPTS - task.masterTimer.getMasterTime()
 
-          if (diff > MASTER_SYNC_THRESHOLD && !task.audioMasterForce) {
+          // 静音一直持续到下一帧的播放时间，否则声音会比画面提前最多 MASTER_SYNC_THRESHOLD
+          if (diff > (task.silent ? 0n : MASTER_SYNC_THRESHOLD) && !task.audioMasterForce) {
             memset(pcmBuffer.data[0], 0, pcmBuffer.maxnbSamples * reinterpret_cast<int32>(sizeof(float)) * pcmBuffer.channels)
             rightIPCPort.reply(request, request.params.withPts ? { ret: 0, pts: NaN } : 0)
             this.fakeSyncPts(task)
@@ -687,7 +691,8 @@ export default class AudioRenderPipeline extends Pipeline {
 
           const diff = task.currentPTS - task.masterTimer.getMasterTime()
 
-          if (diff > MASTER_SYNC_THRESHOLD && !task.audioMasterForce) {
+          // 静音一直持续到下一帧的播放时间，否则声音会比画面提前最多 MASTER_SYNC_THRESHOLD
+          if (diff > (task.silent ? 0n : MASTER_SYNC_THRESHOLD) && !task.audioMasterForce) {
             const pcm = new Uint8Array(task.outPCMBuffer.nbSamples * reinterpret_cast<int32>(sizeof(float)) * task.playChannels)
             rightIPCPort.reply(request, request.params.withPts ? { pcm: pcm.buffer, pts: NaN } : pcm.buffer, null, [pcm.buffer])
             this.fakeSyncPts(task)
@@ -971,8 +976,9 @@ export default class AudioRenderPipeline extends Pipeline {
           // the frame goes through clockPts again when it is played: start counting from it
           task.lastSourcePts = NOPTS_VALUE_BIGINT
           task.ended = false
-          task.lastNotifyPTS = pts
-          task.stats.audioCurrentTime = pts
+          // 下一帧可能在 seek 时间之后很久，当前时间是 seek 的时间
+          task.lastNotifyPTS = timestamp
+          task.stats.audioCurrentTime = timestamp
           task.currentPTS = pts
           task.masterTimer.setMasterTime(timestamp)
           task.lastMasterPts = timestamp
@@ -1048,6 +1054,12 @@ export default class AudioRenderPipeline extends Pipeline {
   }
 
   private fakeSyncPts(task: SelfTask) {
+    task.silent = true
+    // 静音的 pull 不会调用 receiveToPCMBuffer，在这里通知 beforeSeek，否则要等到下一帧的播放时间
+    if (task.seekSync) {
+      task.seekSync()
+      task.seekSync = null
+    }
     const pts = task.masterTimer.getMasterTime()
     if (pts - task.lastNotifyPTS >= 1000n) {
       task.lastNotifyPTS = pts
@@ -1059,6 +1071,7 @@ export default class AudioRenderPipeline extends Pipeline {
   }
 
   private syncPts(task: SelfTask, maxnbSamples: int32, queued?: int32) {
+    task.silent = false
     const latency = (((task.useStretchpitcher ? task.stretchpitcher.getLatency() : 0)
         // 双缓冲，假定后缓冲播放到中间
         // the node may tell how much it has scheduled ahead (AudioSourceBufferNode keeps a lookahead)
