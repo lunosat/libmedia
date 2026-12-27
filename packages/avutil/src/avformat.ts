@@ -67,7 +67,9 @@ export const enum AVFormat {
   TTML,
 
   // StellaPlay: RealMedia (.rm, .rmvb); last so the values above do not move
-  RM
+  RM,
+  // StellaPlay: ASF (.asf, .wmv, .wma)
+  ASF
 }
 
 export const enum IOType {

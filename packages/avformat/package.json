@@ -124,6 +124,12 @@
       "default": "./dist/esm/formats/IRmFormat.js",
       "types": "./dist/esm/formats/IRmFormat.d.ts"
     },
+    "./IAsfFormat": {
+      "import": "./dist/esm/formats/IAsfFormat.js",
+      "require": "./dist/cjs/formats/IAsfFormat.cjs",
+      "default": "./dist/esm/formats/IAsfFormat.js",
+      "types": "./dist/esm/formats/IAsfFormat.d.ts"
+    },
     "./IOggFormat": {
       "import": "./dist/esm/formats/IOggFormat.js",
       "require": "./dist/cjs/formats/IOggFormat.cjs",

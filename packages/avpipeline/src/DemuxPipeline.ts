@@ -605,6 +605,15 @@ export default class DemuxPipeline extends Pipeline {
             return errorType.FORMAT_NOT_SUPPORT
           }
           break
+        case AVFormat.ASF:
+          if (defined(ENABLE_DEMUXER_ASF)) {
+            iformat = new (((await import('@libmedia/avformat/IAsfFormat')).default))()
+          }
+          else {
+            logger.error('asf format not support, maybe you can rebuild avmedia')
+            return errorType.FORMAT_NOT_SUPPORT
+          }
+          break
         default:
           logger.error('format not support')
           return errorType.FORMAT_NOT_SUPPORT

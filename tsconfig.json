@@ -62,6 +62,7 @@
       "@libmedia/avformat/IRtspFormat": ["./packages/avformat/src/formats/IRtspFormat"],
       "@libmedia/avformat/IAviFormat": ["./packages/avformat/src/formats/IAviFormat"],
       "@libmedia/avformat/IRmFormat": ["./packages/avformat/src/formats/IRmFormat"],
+      "@libmedia/avformat/IAsfFormat": ["./packages/avformat/src/formats/IAsfFormat"],
 
       "@libmedia/avformat/OFlvFormat": ["./packages/avformat/src/formats/OFlvFormat"],
       "@libmedia/avformat/OIsobmffFormat": ["./packages/avformat/src/formats/OIsobmffFormat"],
@@ -177,6 +178,8 @@
       "ENABLE_DEMUXER_AVI": true,
       // StellaPlay: RealMedia (.rm, .rmvb)
       "ENABLE_DEMUXER_RM": true,
+      // StellaPlay: ASF (.asf, .wmv, .wma)
+      "ENABLE_DEMUXER_ASF": true,
 
       // 开启支持 flv 封装格式
       "ENABLE_MUXER_FLV": true,

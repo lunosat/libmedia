@@ -31,8 +31,11 @@ import {
   type IOReader
 } from '@libmedia/common/io'
 
+const ASF_MAGIC = [0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11]
+
 export default async function analyzeAVFormat(ioReader: IOReader, defaultFormat: AVFormat = AVFormat.UNKNOWN): Promise<AVFormat> {
   let magic = await ioReader.peekString(8)
+  const asfMagic = await ioReader.peekBuffer(8)
   if (/^FLV/.test(magic)) {
     return AVFormat.FLV
   }
@@ -71,6 +74,10 @@ export default async function analyzeAVFormat(ioReader: IOReader, defaultFormat:
   }
   else if (/^\.RMF\0\0/.test(magic)) {
     return AVFormat.RM
+  }
+  // ASF: first half of the header object GUID (not text: compared as bytes)
+  else if (magic.startsWith('0&') && ASF_MAGIC.every((byte, i) => byte === asfMagic[i])) {
+    return AVFormat.ASF
   }
   // 私有的 magic
   else if (/^LIMA/.test(magic)) {

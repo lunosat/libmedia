@@ -84,6 +84,9 @@ export const Ext2Format: Record<string, AVFormat> = {
   'avi': AVFormat.AVI,
   'rm': AVFormat.RM,
   'rmvb': AVFormat.RM,
+  'asf': AVFormat.ASF,
+  'wmv': AVFormat.ASF,
+  'wma': AVFormat.ASF,
   'avif': AVFormat.AVIF,
   'heic': AVFormat.HEIF
 }
@@ -105,6 +108,7 @@ export const VideoCodecString2CodecId = {
   'wmv1': AVCodecID.AV_CODEC_ID_WMV1,
   'wmv2': AVCodecID.AV_CODEC_ID_WMV2,
   'wmv3': AVCodecID.AV_CODEC_ID_WMV3,
+  'vc1': AVCodecID.AV_CODEC_ID_VC1,
   'avc': AVCodecID.AV_CODEC_ID_H264,
   'hevc': AVCodecID.AV_CODEC_ID_HEVC,
   'h265': AVCodecID.AV_CODEC_ID_HEVC,
@@ -142,6 +146,9 @@ export const AudioCodecString2CodecId = {
   'pcm_mulaw': AVCodecID.AV_CODEC_ID_PCM_MULAW,
   'wmav1': AVCodecID.AV_CODEC_ID_WMAV1,
   'wmav2': AVCodecID.AV_CODEC_ID_WMAV2,
+  'wmapro': AVCodecID.AV_CODEC_ID_WMAPRO,
+  'wmavoice': AVCodecID.AV_CODEC_ID_WMAVOICE,
+  'wmalossless': AVCodecID.AV_CODEC_ID_WMALOSSLESS,
   'cook': AVCodecID.AV_CODEC_ID_COOK,
   'sipr': AVCodecID.AV_CODEC_ID_SIPR,
   'ralf': AVCodecID.AV_CODEC_ID_RALF,
@@ -245,6 +252,7 @@ export const Format2AVFormat: Record<string, AVFormat> = {
   'rtmp': AVFormat.RTMP,
   'avi': AVFormat.AVI,
   'rm': AVFormat.RM,
+  'asf': AVFormat.ASF,
   'h264': AVFormat.H264,
   'h265': AVFormat.HEVC,
   'h266': AVFormat.VVC

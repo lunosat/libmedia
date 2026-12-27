@@ -107,10 +107,11 @@ export default class WasmVideoDecoder {
 
   private dtsQueue: int64[] = []
 
-  // MPEG-4 Part 2 without pts (AVI): what the decoder will skip, so that dtsQueue keeps one entry per output frame
+  // MPEG-4 Part 2, WMV3 and VC-1 without pts (AVI, ASF): what the decoder will skip, so that dtsQueue keeps one entry per output frame
   private discard: AVDiscard = AVDiscard.AVDISCARD_DEFAULT
   private refsSinceFlush: number = 0
   private packedBPending: boolean = false
+  private vc1Sequence: Vc1Sequence | undefined
 
   constructor(options: WasmVideoDecoderOptions) {
     this.options = options
@@ -357,10 +358,12 @@ export default class WasmVideoDecoder {
    */
   public setSkipFrameDiscard(discard: AVDiscard) {
     // Without pts the frames are stamped from dtsQueue in output order, which only stays right when the frames the
-    // decoder skips are known (queueDts). That is done for MPEG-4 Part 2; for the other codecs without pts (H.264, HEVC,
-    // MPEG-2 in AVI) skipping non-reference frames would shift every later timestamp, so it is not applied.
+    // decoder skips are known (queueDts). That is done for MPEG-4 Part 2, WMV3 and VC-1; for the other codecs without
+    // pts (H.264, HEVC, MPEG-2 in AVI) skipping non-reference frames would shift every later timestamp, so it is not applied.
     if ((this.parameters?.flags & AVCodecParameterFlags.AV_CODECPAR_FLAG_NO_PTS)
       && this.parameters.codecId !== AVCodecID.AV_CODEC_ID_MPEG4
+      && this.parameters.codecId !== AVCodecID.AV_CODEC_ID_WMV3
+      && this.parameters.codecId !== AVCodecID.AV_CODEC_ID_VC1
       && discard > AVDiscard.AVDISCARD_DEFAULT
       && discard < AVDiscard.AVDISCARD_NONINTRA
     ) {
@@ -373,6 +376,7 @@ export default class WasmVideoDecoder {
   private resetNoPtsState() {
     this.refsSinceFlush = 0
     this.packedBPending = false
+    this.vc1Sequence = undefined
   }
 
   /**
@@ -385,14 +389,30 @@ export default class WasmVideoDecoder {
    * decodes the B-VOP with the next packet.
    */
   private queueDts(avpacket: pointer<AVPacket>) {
-    if (this.parameters.codecId === AVCodecID.AV_CODEC_ID_MPEG4) {
+    const codecId = this.parameters.codecId
+    if (codecId === AVCodecID.AV_CODEC_ID_MPEG4
+      || codecId === AVCodecID.AV_CODEC_ID_WMV3
+      || codecId === AVCodecID.AV_CODEC_ID_VC1
+    ) {
       let isB = false
-      if (this.packedBPending) {
+      const data = mapUint8Array(avpacket.data, reinterpret_cast<size>(avpacket.size))
+      if (codecId !== AVCodecID.AV_CODEC_ID_MPEG4) {
+        if (!this.vc1Sequence) {
+          this.vc1Sequence = vc1ParseSequence(this.parameters.extradata
+            ? mapUint8Array(this.parameters.extradata, reinterpret_cast<size>(this.parameters.extradataSize))
+            : new Uint8Array(0))
+        }
+        isB = vc1IsB(data, this.vc1Sequence)
+        if (!isB) {
+          this.refsSinceFlush++
+        }
+      }
+      else if (this.packedBPending) {
         this.packedBPending = false
         isB = true
       }
       else {
-        const types = mpeg4VopTypes(mapUint8Array(avpacket.data, reinterpret_cast<size>(avpacket.size)))
+        const types = mpeg4VopTypes(data)
         if (types.length) {
           isB = types[0] === MPEG4_VOP_B
           if (!isB) {
@@ -442,4 +462,85 @@ function mpeg4VopTypes(data: Uint8Array) {
     }
   }
   return types
+}
+
+/** What the frame type is read with (SMPTE 421M sequence header; WMV3 has a short form of it as extradata) */
+interface Vc1Sequence {
+  advanced: boolean
+  interlace: boolean
+  finterpflag: boolean
+  rangered: boolean
+  bFrames: boolean
+}
+
+/** Bits of up to `length` bytes of VC-1 from offset, without the emulation prevention bytes (advanced profile) */
+function vc1Bits(data: Uint8Array, offset: number, length: number, escaped: boolean) {
+  let bits = ''
+  let zeros = 0
+  for (let i = offset; i < data.length && length > 0; i++) {
+    if (escaped && zeros >= 2 && data[i] === 3) {
+      zeros = 0
+      continue
+    }
+    zeros = data[i] ? 0 : zeros + 1
+    bits += data[i].toString(2).padStart(8, '0')
+    length--
+  }
+  return bits
+}
+
+/** Offset after the start code 00 00 01 `code`, -1 without one */
+function vc1AfterStartCode(data: Uint8Array, code: number) {
+  for (let i = 0; i + 3 < data.length; i++) {
+    if (!data[i] && !data[i + 1] && data[i + 2] === 1 && data[i + 3] === code) {
+      return i + 4
+    }
+  }
+  return -1
+}
+
+function vc1ParseSequence(extradata: Uint8Array): Vc1Sequence {
+  const start = vc1AfterStartCode(extradata, 0x0f)
+  if (start >= 0) {
+    // profile 2, level 3, chroma 2, frame rate 3, bit rate 5, postproc 1, width 12, height 12, broadcast 1, interlace 1
+    const bits = vc1Bits(extradata, start, 8, true)
+    return { advanced: true, interlace: bits[41] === '1', finterpflag: false, rangered: false, bFrames: true }
+  }
+  const bits = vc1Bits(extradata, 0, 4, false).padEnd(32, '0')
+  return {
+    advanced: false,
+    interlace: false,
+    rangered: bits[24] === '1',
+    bFrames: bits.slice(25, 28) !== '000',
+    finterpflag: bits[30] === '1'
+  }
+}
+
+/** Whether the frame in the packet is a B (or BI) one: shown right after it is decoded, and never a reference */
+function vc1IsB(data: Uint8Array, sequence: Vc1Sequence) {
+  if (!sequence.bFrames) {
+    return false
+  }
+  if (!sequence.advanced) {
+    // interpfrm?, frame counter 2, rangeredfrm?, then 1: P, 01: I, 00: B
+    const at = (sequence.finterpflag ? 1 : 0) + 2 + (sequence.rangered ? 1 : 0)
+    return vc1Bits(data, 0, 1, false).slice(at, at + 2) === '00'
+  }
+  let offset = 0
+  if (!data[0] && !data[1] && data[2] === 1) {
+    offset = vc1AfterStartCode(data, 0x0d)
+    if (offset < 0) {
+      return false
+    }
+  }
+  let bits = vc1Bits(data, offset, 2, true)
+  if (sequence.interlace) {
+    // 0: progressive, 10: interlaced frame, 11: two fields, with the types of both in 3 bits (1xx: B or BI)
+    if (bits.startsWith('11')) {
+      return bits[2] === '1'
+    }
+    bits = bits.slice(bits[0] === '0' ? 1 : 2)
+  }
+  // 0: P, 10: B, 110: I, 1110: BI, 1111: skipped P
+  return bits.startsWith('10') || bits.startsWith('1110')
 }

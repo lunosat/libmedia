@@ -633,6 +633,8 @@ export default class IAviFormat extends IFormat {
           || stream.codecpar.codecId === AVCodecID.AV_CODEC_ID_VVC
           || stream.codecpar.codecId === AVCodecID.AV_CODEC_ID_MPEG2VIDEO
           || stream.codecpar.codecId === AVCodecID.AV_CODEC_ID_MPEG4
+          || stream.codecpar.codecId === AVCodecID.AV_CODEC_ID_VC1
+          || stream.codecpar.codecId === AVCodecID.AV_CODEC_ID_WMV3
         ) {
           stream.codecpar.flags |= AVCodecParameterFlags.AV_CODECPAR_FLAG_NO_PTS
         }

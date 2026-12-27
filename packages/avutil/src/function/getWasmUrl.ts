@@ -1,3 +1,4 @@
+// Modified for StellaPlay (https://github.com/lunosat/libmedia), 2026-12; see CHANGES-stellaplay.md
 import { base64 } from '@libmedia/common'
 import { AVCodecID } from '../codec'
 
@@ -105,6 +106,7 @@ export default function getWasmUrl(baseUrl: string, type: 'decoder' | 'encoder' 
         case AVCodecID.AV_CODEC_ID_WMV1:
         case AVCodecID.AV_CODEC_ID_WMV2:
         case AVCodecID.AV_CODEC_ID_WMV3:
+        case AVCodecID.AV_CODEC_ID_VC1:
           return `${baseUrl}/decode/wmv${tag}.wasm`
         case AVCodecID.AV_CODEC_ID_MJPEG:
           return `${baseUrl}/decode/mjpeg${tag}.wasm`

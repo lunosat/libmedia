@@ -525,6 +525,7 @@ export const AVPlayerSupportedCodecs = [
   AVCodecID.AV_CODEC_ID_WMV1,
   AVCodecID.AV_CODEC_ID_WMV2,
   AVCodecID.AV_CODEC_ID_WMV3,
+  AVCodecID.AV_CODEC_ID_VC1,
   AVCodecID.AV_CODEC_ID_MJPEG,
   AVCodecID.AV_CODEC_ID_PNG,
   AVCodecID.AV_CODEC_ID_WEBP,
@@ -997,8 +998,11 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
         return true
       }
 
-      if (this.formatContext.format === AVFormat.AVI || this.formatContext.format === AVFormat.RM) {
-        // avi 封装层没有 pts，不能使用 mse (RealMedia: no MSE codec for RealVideo / RealAudio either)
+      if (this.formatContext.format === AVFormat.AVI
+        || this.formatContext.format === AVFormat.RM
+        || this.formatContext.format === AVFormat.ASF
+      ) {
+        // avi 封装层没有 pts，不能使用 mse (RealMedia, ASF: no MSE codec for RealVideo / WMV and their audio either)
         return false
       }
 
