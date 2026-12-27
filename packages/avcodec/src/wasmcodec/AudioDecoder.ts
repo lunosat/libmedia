@@ -4,6 +4,8 @@
  * 版权所有 (C) 2024 赵高兴
  * Copyright (C) 2024 Gaoxing Zhao
  *
+ * Modified for StellaPlay (https://github.com/lunosat/libmedia), 2026-12; see CHANGES-stellaplay.md
+ *
  * 此文件是 libmedia 的一部分
  * This file is part of libmedia.
  * 
@@ -35,7 +37,8 @@ import {
   avdict,
   avMallocz,
   errorType,
-  type AVRational
+  type AVRational,
+  NOPTS_VALUE_BIGINT
 } from '@libmedia/avutil'
 
 import {
@@ -44,6 +47,9 @@ import {
 } from '@libmedia/cheap'
 
 import { logger, support, object, is, type Data } from '@libmedia/common'
+
+/** FFmpeg's AV_NOPTS_VALUE is INT64_MIN; NOPTS_VALUE_BIGINT here is -1. */
+const FFMPEG_NOPTS_VALUE = -(1n << 63n)
 
 export type WasmAudioDecoderOptions = {
   resource: WebAssemblyResource
@@ -63,6 +69,11 @@ export default class WasmAudioDecoder {
 
   private timeBase: AVRational | undefined
 
+  // Times of the frames of the packet being decoded (see stampFrame)
+  private sourcePts: int64 = NOPTS_VALUE_BIGINT
+  private packetPts: int64 = NOPTS_VALUE_BIGINT
+  private samplesSincePts: number = 0
+
   constructor(options: WasmAudioDecoderOptions) {
     this.options = options
     this.decoder = new WebAssemblyRunner(options.resource)
@@ -75,8 +86,35 @@ export default class WasmAudioDecoder {
     return this.frame = this.options.avframePool ? this.options.avframePool.alloc() : createAVFrame()
   }
 
+  /**
+   * A packet with several frames (WMA superframes) has one pts, and FFmpeg gives it to the first frame only (the others
+   * have none, or the same one): each of the others starts where the one before it ends.
+   */
+  private stampFrame() {
+    const pts = this.frame.pts === FFMPEG_NOPTS_VALUE ? NOPTS_VALUE_BIGINT : this.frame.pts
+    if (this.samplesSincePts
+      && this.packetPts !== NOPTS_VALUE_BIGINT
+      && (pts === NOPTS_VALUE_BIGINT || pts === this.sourcePts)
+      && this.frame.sampleRate > 0
+    ) {
+      this.frame.pts = this.packetPts + static_cast<int64>(Math.round(
+        this.samplesSincePts * this.timeBase!.den / (this.frame.sampleRate * this.timeBase!.num)
+      ))
+    }
+    else {
+      if (pts === NOPTS_VALUE_BIGINT) {
+        this.frame.pts = this.packetPts
+      }
+      this.sourcePts = pts
+      this.packetPts = this.frame.pts
+      this.samplesSincePts = 0
+    }
+    this.samplesSincePts += this.frame.nbSamples
+  }
+
   private outputAVFrame() {
     if (this.frame) {
+      this.stampFrame()
       if (this.options.onReceiveAVFrame) {
         this.frame.timeBase.den = this.timeBase!.den
         this.frame.timeBase.num = this.timeBase!.num
@@ -153,6 +191,9 @@ export default class WasmAudioDecoder {
     if (ret) {
       return ret
     }
+
+    this.packetPts = avpacket.pts
+    this.samplesSincePts = 0
 
     while (true) {
       ret = this.receiveAVFrame()

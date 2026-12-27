@@ -4,6 +4,8 @@
  * 版权所有 (C) 2024 赵高兴
  * Copyright (C) 2024 Gaoxing Zhao
  *
+ * Modified for StellaPlay (https://github.com/lunosat/libmedia), 2026-12; see CHANGES-stellaplay.md
+ *
  * 此文件是 libmedia 的一部分
  * This file is part of libmedia.
  * 
@@ -314,7 +316,10 @@ export async function analyzeStreams(formatContext: AVIFormatContext): Promise<i
         roundStandardFramerate(stream.codecpar.framerate)
       }
       const duration = static_cast<double>(dtsList[dtsList.length - 1] - stream.startTime) * stream.timeBase.num / stream.timeBase.den
-      if (duration) {
+      // WMA 1 and 2: the bit rate of the header is a parameter of the decoder, not a statistic
+      const bitrateFixed = stream.codecpar.bitrate > 0n
+        && (stream.codecpar.codecId === AVCodecID.AV_CODEC_ID_WMAV1 || stream.codecpar.codecId === AVCodecID.AV_CODEC_ID_WMAV2)
+      if (duration && !bitrateFixed) {
         stream.codecpar.bitrate = static_cast<int64>(streamBitMap[stream.index] * 8 / duration)
       }
     }

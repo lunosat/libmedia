@@ -55,7 +55,8 @@ export default async function analyzeAVFormat(ioReader: IOReader, defaultFormat:
     return AVFormat.FLAC
   }
   else if (/^RIFF/.test(magic)) {
-    const dataType = (await ioReader.peekString(12)).slice(8)
+    // By bytes: the size field before it may decode to fewer characters than bytes
+    const dataType = String.fromCharCode(...(await ioReader.peekBuffer(12)).subarray(8))
     if (/^WAVE/.test(dataType)) {
       return AVFormat.WAV
     }

@@ -89,5 +89,7 @@ export interface AVIStreamContext {
 
   samples: AVISample[]
   sampleEnd: boolean
+  /** after a seek: take the time of the first chunk from the index (empty chunks before it move currentDts) */
+  resync?: boolean
   currentSample: number
 }

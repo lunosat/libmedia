@@ -185,6 +185,10 @@ export default class IAviFormat extends IFormat {
     return 100
   }
 
+  private getSampleSize(context: AVIStreamContext): int64 {
+    return context.dwSampleSize > 1 ? static_cast<int64>(context.dwSampleSize as int32) : 1n
+  }
+
   private getDuration(context: AVIStreamContext, len: int32) {
     if (context.dwSampleSize) {
       return static_cast<int64>(len)
@@ -1020,6 +1024,14 @@ export default class IAviFormat extends IFormat {
 
     const streamContext = stream.privData as AVIStreamContext
 
+    if (streamContext.resync) {
+      streamContext.resync = false
+      const sample = streamContext.samples[streamContext.currentSample]
+      if (sample.pos === formatContext.ioReader.getPos() - 8n) {
+        streamContext.currentDts = sample.dts
+      }
+    }
+
     avpacket.timeBase.den = stream.timeBase.den
     avpacket.timeBase.num = stream.timeBase.num
     avpacket.streamIndex = stream.index
@@ -1293,6 +1305,8 @@ export default class IAviFormat extends IFormat {
 
     let pos = NOPTS_VALUE_BIGINT
 
+    timestamp *= this.getSampleSize(streamContext)
+
     let index = array.binarySearch(streamContext.samples, (item) => {
       if (item.dts > timestamp) {
         return -1
@@ -1324,7 +1338,12 @@ export default class IAviFormat extends IFormat {
       array.each(formatContext.streams, (st) => {
         if (st !== stream) {
           const stContext = st.privData as AVIStreamContext
-          let timestamp = avRescaleQ(streamContext.currentDts, stream.timeBase, st.timeBase)
+          // The index counts bytes when there is a sample size (PCM, WMA), the time base counts samples
+          let timestamp = avRescaleQ(
+            streamContext.currentDts / this.getSampleSize(streamContext),
+            stream.timeBase,
+            st.timeBase
+          ) * this.getSampleSize(stContext)
 
           let index = array.binarySearch(stContext.samples, (sample) => {
             if (sample.dts > timestamp) {
@@ -1359,6 +1378,27 @@ export default class IAviFormat extends IFormat {
       })
 
       if (pos !== NOPTS_VALUE_BIGINT) {
+        // Interleaved files are read chunk by chunk from pos: every stream continues with its first chunk from there,
+        // not with the one of the seek time, or the chunks in between would get the time (and key flag) of later ones.
+        if (!this.context.nonInterleaved) {
+          formatContext.streams.forEach((st) => {
+            const context = st.privData as AVIStreamContext
+            if (!context.samples?.length) {
+              return
+            }
+            let i = st === stream ? index : Math.min(context.currentSample, context.samples.length - 1)
+            while (i > 0 && context.samples[i - 1].pos >= pos) {
+              i--
+            }
+            while (i < context.samples.length - 1 && context.samples[i].pos < pos) {
+              i++
+            }
+            context.currentSample = i
+            context.currentDts = context.samples[i].dts
+            context.sampleEnd = false
+            context.resync = true
+          })
+        }
         await formatContext.ioReader.seek(pos)
         this.context.currentIndex = -1
       }

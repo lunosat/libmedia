@@ -6,6 +6,52 @@ The WebAssembly decoders are FFmpeg builds configured with `--enable-gpl --enabl
 GPL-3.0-or-later; their source (FFmpeg from [zhaohappy/FFmpeg](https://github.com/zhaohappy/FFmpeg), branch
 `libmedia7.0`, plus the patches and scripts in this repository) is attached to every release.
 
+## 1.4.0-sp.12 (2026-12-27)
+
+### ASF: Windows Media files (.wmv, .asf, .wma)
+
+- **New demuxer `IAsfFormat`** (`AVFormat.ASF`, `ENABLE_DEMUXER_ASF`; extensions `asf`, `wmv`, `wma`). The parsing is in
+  `formats/asf/AsfDemuxer.ts`, plain TypeScript that runs in Node: fragmented media objects, multiple and compressed
+  payloads, padding, audio spread, preroll, streams described only in the header extension, pixel aspect ratio,
+  language. The format is recognized by its GUID, so a WMV named `.mp4` opens too. ASF is never sent to MSE.
+- **Seeking** goes to the keyframe at or before the target with the Simple Index Object, or without it by a search over
+  the data packets, and starts reading early enough to have the audio of the target. The duration of cut files and
+  live captures is measured from their last packets instead of the header.
+- **DRM**: files with a Content Encryption object, or streams marked as encrypted, are refused when opening with the new
+  `errorType.DRM_PROTECTED` (-11).
+- **WMV3 and VC-1 with B-frames**: ASF stores decoding times only, so these take the path without pts that AVI uses. The
+  wasm video decoder now recognizes B and BI frames of WMV3 and VC-1 as it did for MPEG-4 Part 2: the ones it skips
+  (after a seek, or to catch up) no longer shift the times of the frames after them.
+- **New wasm targets in CI**: `wmv` (WMV 7, 8 and 9 and VC-1; also `wmv-simd`) and `wma` (WMA 1 and 2, Pro, Lossless,
+  Voice). `getWasmUrl` maps VC-1 to `wmv`.
+- The `WMV3`, `WVC1` and `WMVA` tags are now known in AVI and Matroska as well.
+
+Not supported: DVR-MS recordings (their audio is in another kind of stream), the Voxware audio codecs and image or
+command streams.
+
+### Fixes found on the way
+
+- **Audio times inside a packet**: a WMA packet holds several frames and FFmpeg gives a time to the first only. The wasm
+  audio decoder now stamps the others from the samples before them; the audio clock froze between packets (up to 0.7 s
+  with WMA Pro).
+- **WMA bit rate**: stream analysis no longer replaces the bit rate of the header for WMA 1 and 2. The decoder derives its
+  tables from it, and low rate files failed on every packet.
+- **AVI seeking**: after a seek, the chunks between the read position and the target got the time and key flag of later
+  ones, so decoding could start without a keyframe (broken picture until the next one). It happened with audio in large
+  chunks (PCM, WMA). The index of audio with a sample size (PCM, WMA) was also compared in the wrong unit, which made a
+  seek read from near the start of the file; and empty chunks no longer shift the times after a seek.
+- **AVI detection**: a file whose RIFF size happened to be valid multi-byte UTF-8 was not recognized as AVI.
+- **Matroska**: WMV3 and VC-1 in `V_MS/VFW/FOURCC` use the times as decoding times; WMA in `A_MS/ACM` is read.
+
+### Tests
+
+- Packets (bytes, times, keyframes) equal to `ffmpeg -c copy -f framemd5` for the sample files of the FFmpeg archive and
+  files made with ffmpeg; files cut at the end differ only in the last, incomplete object. Seeks to random times with
+  and without the index; 600 corrupted files without a hang (`build/stellaplay/asf-check`).
+- Played and seeked in headless Chromium and Firefox, comparing the picture after each seek with the frame of that time:
+  WMV 7, 8, 9 (with B and BI frames), VC-1 Advanced (WMVA, WVC1 1080p and interlaced), WMA 1, 2, Pro 5.1, Lossless and Voice, and
+  the same streams in AVI and Matroska. Chromium also without cross-origin isolation and without SIMD.
+
 ## 1.4.0-sp.11 (2026-12-20)
 
 ### External audio: a seek before play() moves the other file too

@@ -37,6 +37,7 @@ import { EbmlSyntaxAttachments, EbmlSyntaxBlockGroup, EbmlSyntaxChapters, EbmlSy
 import findStreamByTrackUid from './matroska/function/findStreamByTrackUid'
 import findStreamByTrackNumber from './matroska/function/findStreamByTrackNumber'
 import * as riff from './riff/riff'
+import { getWavCodecId } from './riff/iriff'
 import * as isomTags from './isom/tags'
 
 import { memcpyFromUint8Array, mapUint8Array } from '@libmedia/cheap'
@@ -277,6 +278,32 @@ export default class IMatroskaFormat extends IFormat {
             stream.codecpar.codecId === isomTags.codecIsobmffVideoTags[stream.codecpar.codecTag] || AVCodecID.AV_CODEC_ID_NONE
           }
           extradataOffset = 40
+          // The times of a VFW track are decode times. Only flagged for the codecs whose frame types the decoder reads.
+          if (stream.codecpar.codecId === AVCodecID.AV_CODEC_ID_WMV3
+            || stream.codecpar.codecId === AVCodecID.AV_CODEC_ID_VC1
+          ) {
+            stream.codecpar.flags &= ~AVCodecParameterFlags.AV_CODECPAR_FLAG_NO_DTS
+            stream.codecpar.flags |= AVCodecParameterFlags.AV_CODECPAR_FLAG_NO_PTS
+          }
+        }
+        else if (track.codecId === 'A_MS/ACM' && track.codecPrivate?.size >= 18) {
+          // WAVEFORMATEX: only WMA is read here, its decoder needs the exact bit rate and block align of this header
+          const header = track.codecPrivate.data
+          // WAVEFORMATEXTENSIBLE (5.1): the tag is the start of the sub-format GUID
+          const extensible = header[0] === 0xfe && header[1] === 0xff && track.codecPrivate.size >= 40
+          const tag = extensible ? (header[24] | (header[25] << 8)) : (header[0] | (header[1] << 8))
+          const codecId = getWavCodecId(tag, header[14] | (header[15] << 8))
+          if (codecId === AVCodecID.AV_CODEC_ID_WMAV1
+            || codecId === AVCodecID.AV_CODEC_ID_WMAV2
+            || codecId === AVCodecID.AV_CODEC_ID_WMAPRO
+          ) {
+            stream.codecpar.codecId = codecId
+            stream.codecpar.codecTag = tag
+            stream.codecpar.bitrate = static_cast<int64>((header[8] | (header[9] << 8) | (header[10] << 16)) * 8)
+            stream.codecpar.blockAlign = header[12] | (header[13] << 8)
+            stream.codecpar.bitsPerCodedSample = header[14] | (header[15] << 8)
+            extradataOffset = extensible ? 40 : 18
+          }
         }
         else if (track.codecId === 'V_QUICKTIME' && track.codecPrivate?.size >= 21) {
           const tags = stream.codecpar.codecType === AVMediaType.AVMEDIA_TYPE_AUDIO ? isomTags.codecIsobmffAudioTags : isomTags.codecIsobmffVideoTags
@@ -987,7 +1014,12 @@ export default class IMatroskaFormat extends IFormat {
       avpacket.pos = basePos + this.blockReader.getPos()
       avpacket.streamIndex = stream.index
       avpacket.timeBase = stream.timeBase
-      avpacket.pts = framePts
+      if (stream.codecpar.flags & AVCodecParameterFlags.AV_CODECPAR_FLAG_NO_PTS) {
+        avpacket.dts = framePts
+      }
+      else {
+        avpacket.pts = framePts
+      }
       avpacket.size = size
       avpacket.duration = laceDuration
       const data: pointer<uint8> = avMalloc(size)
