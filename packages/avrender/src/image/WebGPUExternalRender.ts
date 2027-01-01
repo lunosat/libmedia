@@ -173,18 +173,22 @@ export default class WebGPUExternalRender extends WebGPURender {
 
   private checkFrame(frame: VideoFrame, alpha?: VideoFrame) {
     const hasAlpha = !!alpha
+    // the visible area is what gets drawn: the coded one can have padding (1088 lines for 1080, or 258 for 240 in the
+    // software decoder of Chrome) and made the picture narrower
+    const width = frame.visibleRect?.width ?? frame.codedWidth
+    const height = frame.visibleRect?.height ?? frame.codedHeight
     const primaries = (frame.realColorSpace || frame.colorSpace).primaries
     const transfer = (frame.realColorSpace || frame.colorSpace).transfer
-    if (frame.codedWidth !== this.textureWidth
-      || frame.codedHeight !== this.videoHeight
-      || frame.codedWidth !== this.videoWidth
+    if (width !== this.textureWidth
+      || height !== this.videoHeight
+      || width !== this.videoWidth
       || this.hasAlpha !== hasAlpha
       || this.primaries !== primaries
       || this.transfer !== transfer
     ) {
-      this.videoWidth = frame.codedWidth
-      this.videoHeight = frame.codedHeight
-      this.textureWidth = frame.codedWidth
+      this.videoWidth = width
+      this.videoHeight = height
+      this.textureWidth = width
       this.hasAlpha = hasAlpha
       this.primaries = primaries
       this.transfer = transfer

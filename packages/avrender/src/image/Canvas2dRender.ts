@@ -102,9 +102,13 @@ export default class CanvasImageRender extends ImageRender {
 
   private checkFrame(frame: VideoFrame, alpha?: VideoFrame) {
     const hasAlpha = !!alpha
-    if (frame.codedWidth !== this.textureWidth
-      || frame.codedHeight !== this.videoHeight
-      || frame.codedWidth !== this.videoWidth
+    // the visible area is what gets drawn: the coded one can have padding (1088 lines for 1080, or 258 for 240 in the
+    // software decoder of Chrome) and made the picture narrower
+    const width = frame.visibleRect?.width ?? frame.codedWidth
+    const height = frame.visibleRect?.height ?? frame.codedHeight
+    if (width !== this.textureWidth
+      || height !== this.videoHeight
+      || width !== this.videoWidth
       || this.hasAlpha !== hasAlpha
     ) {
       if (this.alphaMask) {
@@ -112,14 +116,14 @@ export default class CanvasImageRender extends ImageRender {
         this.alphaMask = null
       }
       this.hasAlpha = hasAlpha
-      this.videoWidth = frame.codedWidth
-      this.videoHeight = frame.codedHeight
-      this.textureWidth = frame.codedWidth
+      this.videoWidth = width
+      this.videoHeight = height
+      this.textureWidth = width
       this.layout()
       this.clear()
 
       if (this.hasAlpha && support.offscreenCanvas && support.webgl) {
-        this.alphaMask = new AlphaMask(frame.codedWidth, frame.codedHeight)
+        this.alphaMask = new AlphaMask(width, height)
       }
     }
   }
