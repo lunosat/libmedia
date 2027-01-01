@@ -1181,6 +1181,9 @@ export default class IAviFormat extends IFormat {
         for (const frame of frames) {
           this.framedQueue.push({ stream, frame })
         }
+        // the packet is filled again, maybe with another stream: a video without pts kept the time of this sound,
+        // and a seek that started with it went to that time
+        unrefAVPacket(avpacket)
       }
     }
     catch (error) {
