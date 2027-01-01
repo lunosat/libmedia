@@ -1,3 +1,4 @@
+// Modified for StellaPlay (https://github.com/lunosat/libmedia), 2027-01; see CHANGES-stellaplay.md
 import { AMBISONIC_BASE_GUID, BROKEN_BASE_GUID, codecBmpGuid, MEDIASUBTYPE_BASE_GUID, WavTag2CodecId } from './riff'
 import { mapSafeUint8Array } from '@libmedia/cheap'
 import { type Data, logger } from '@libmedia/common'

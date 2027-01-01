@@ -15,7 +15,8 @@ origin), and three of our own found while testing them with real files.
 
 - **H.264 in AVI plays.** A file without the configuration in its header (every H.264 AVI we have) failed with "memory
   access out of bounds". It is marked as Annex B, and the profile and the level come from the first packet with an SPS,
-  so WebCodecs can take it too (official: a stream with SPS counts as an access point).
+  so WebCodecs can take it too (official: a stream with SPS counts as an access point). Except in Safari, which gives
+  the frames out of order and has no pts to sort them by here: it keeps the WebAssembly decoder.
 - **Seeking with MP3 cut between chunks.** When a chunk ended no frame the packet was filled again without being
   cleaned, and the video after it kept the time of the sound: the seek waited for a time past the end (73 of 108 seeks
   in one file).

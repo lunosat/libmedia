@@ -7,6 +7,8 @@
  * 此文件是 libmedia 的一部分
  * This file is part of libmedia.
  * 
+ * Modified for StellaPlay (https://github.com/lunosat/libmedia), 2027-01; see CHANGES-stellaplay.md
+ * 
  * libmedia 是自由软件；您可以根据 GNU Lesser General Public License（GNU LGPL）3.1
  * 或任何其更新的版本条款重新分发或修改它
  * libmedia is free software; you can redistribute it and/or
@@ -287,6 +289,13 @@ export default class WebVideoDecoder {
       this.extradata = mapUint8Array(parameters.extradata, reinterpret_cast<size>(parameters.extradataSize)).slice()
     }
     this.parameters = parameters
+
+    // Safari gives the frames out of order when there are B-frames: they are sorted by pts, and without pts (H.264 in
+    // AVI) there is nothing to sort by. The wasm decoder orders them.
+    if ((browser.safari || os.ios) && (parameters.flags & AVCodecParameterFlags.AV_CODECPAR_FLAG_NO_PTS)) {
+      logger.warn('no pts to sort the frames by, not using webcodecs')
+      return errorType.CODEC_NOT_SUPPORT
+    }
 
     const config: VideoDecoderConfig = {
       codec: this.options.codec ?? getVideoCodec(parameters),

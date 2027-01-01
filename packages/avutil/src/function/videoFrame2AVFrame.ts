@@ -6,6 +6,8 @@
  * 此文件是 libmedia 的一部分
  * This file is part of libmedia.
  * 
+ * Modified for StellaPlay (https://github.com/lunosat/libmedia), 2027-01; see CHANGES-stellaplay.md
+ * 
  * libmedia 是自由软件；您可以根据 GNU Lesser General Public License（GNU LGPL）3.1
  * 或任何其更新的版本条款重新分发或修改它
  * libmedia is free software; you can redistribute it and/or

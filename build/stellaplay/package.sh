@@ -53,6 +53,7 @@ Changes: CHANGES-stellaplay.md. Source of this exact build:
 
 JavaScript (avplayer.js, *.avplayer.js, audio-worklet*.js): LGPL-3.0-or-later, see COPYING.LGPLv3.
   Includes cheap and common (MIT, https://github.com/zhaohappy/cheap, https://github.com/zhaohappy/common).
+  Includes fflate (MIT, Copyright (c) 2026 Arjun Barrett, https://github.com/101arrowz/fflate).
 WebAssembly (wasm/*.wasm): built from FFmpeg (https://github.com/zhaohappy/FFmpeg commit $FFMPEG_SHA,
   branch libmedia7.0) configured with --enable-gpl --enable-version3, and SoundTouch (stretchpitch.wasm, LGPL-2.1):
   GPL-3.0-or-later as a whole, see COPYING.GPLv3. Build scripts: build/ in the libmedia source.
