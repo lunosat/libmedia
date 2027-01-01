@@ -629,6 +629,12 @@ export default class IAviFormat extends IFormat {
             }
           }
         }
+        else if (stream.codecpar.codecId === AVCodecID.AV_CODEC_ID_H264
+          || stream.codecpar.codecId === AVCodecID.AV_CODEC_ID_HEVC
+          || stream.codecpar.codecId === AVCodecID.AV_CODEC_ID_VVC
+        ) {
+          stream.codecpar.flags |= AVCodecParameterFlags.AV_CODECPAR_FLAG_H26X_ANNEXB
+        }
         else if (stream.codecpar.codecId === AVCodecID.AV_CODEC_ID_AAC) {
           const extradata = aac.avCodecParameters2Extradata(stream.codecpar)
           const data: pointer<uint8> = avMalloc(reinterpret_cast<size>(extradata.length))
