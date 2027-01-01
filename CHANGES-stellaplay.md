@@ -6,6 +6,22 @@ The WebAssembly decoders are FFmpeg builds configured with `--enable-gpl --enabl
 GPL-3.0-or-later; their source (FFmpeg from [zhaohappy/FFmpeg](https://github.com/zhaohappy/FFmpeg), branch
 `libmedia7.0`, plus the patches and scripts in this repository) is attached to every release.
 
+## 1.4.0-sp.14 (2027-01-01)
+
+### Changing the audio track while playing (`selectAudio`, files with several tracks)
+
+- **The new track goes on exactly where the old one stopped.** The packets kept of the tracks that are not playing are
+  now dropped up to the last one given to the decoder, instead of by the clock in the stats. Without threads the stats
+  are not shared with the demuxer: nothing was ever dropped (memory grew with the time played) and a track started from
+  the beginning of what was kept, seconds late. With threads it could be up to 2 s late after a TrueHD track.
+- **No wait for the read under way.** The change stopped the demuxer after the read in course with the decoder on hold: a
+  slow source (custom loader) meant silence, and a pull answered during that wait was answered twice, which hung the
+  player ("Cannot read properties of undefined (reading 'reply')").
+- **Packets of the old track never reach the new decoder** (up to 64 when leaving TrueHD: decoding errors).
+- The decoder is downloaded before anything changes, so the sound goes on meanwhile; if it cannot be downloaded or
+  opened, `selectAudio` now rejects and the player's status is restored.
+- A pull that was waiting takes the first packet kept of the new track, not the next one read.
+
 ## 1.4.0-sp.13 (2026-12-31)
 
 - **Matroska: seeking in files with Tags after the Cues.** The header reader followed the seek head one element at a

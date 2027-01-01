@@ -127,6 +127,11 @@ type SelfTask = Omit<AudioDecodeTaskOptions, 'resource'> & {
    * demuxer per packet cannot keep up
    */
   batchPull: boolean
+  /**
+   * the stream the decoder was reopened from: its packets still on the way (or in packetQueue) are not for the
+   * new decoder
+   */
+  droppedStreamIndex: int32
 }
 
 /**
@@ -244,6 +249,14 @@ export default class AudioDecodePipeline extends Pipeline {
         return IOError.END
       }
       else if (avpacket > 0) {
+        if (task.pending) {
+          // the decoder is being changed and this packet was already on the way
+          await task.pending
+        }
+        if ((avpacket as pointer<AVPacketRef>).streamIndex === task.droppedStreamIndex) {
+          task.avpacketPool.release(avpacket)
+          continue
+        }
         const ret = task.decoder.decode(avpacket)
         task.avpacketPool.release(avpacket)
         if (ret < 0) {
@@ -339,6 +352,7 @@ export default class AudioDecodePipeline extends Pipeline {
       frameCaches,
       packetQueue: [],
       batchPull: false,
+      droppedStreamIndex: -1,
       inputEnd: false,
       decoder: null,
       parameters: nullptr,
@@ -420,7 +434,8 @@ export default class AudioDecodePipeline extends Pipeline {
     taskId: string,
     parameters: AVCodecParametersSerialize | pointer<AVCodecParameters>,
     resource?: string | ArrayBuffer | WebAssemblyResource,
-    wasmDecoderOptions?: Data
+    wasmDecoderOptions?: Data,
+    oldStreamIndex: int32 = -1
   ) {
     const task = this.tasks.get(taskId)
     if (task) {
@@ -452,6 +467,10 @@ export default class AudioDecodePipeline extends Pipeline {
         if (ret) {
           logger.error(`reopen audio decoder failed, error: ${ret}`)
           resolve(errorType.CODEC_NOT_SUPPORT)
+          if (task.pendingResolve) {
+            task.pendingResolve()
+            task.pending = null
+          }
           return
         }
         if (resource) {
@@ -459,6 +478,8 @@ export default class AudioDecodePipeline extends Pipeline {
         }
         task.decoder.close()
         task.decoder = decoder
+        task.droppedStreamIndex = oldStreamIndex
+        task.inputEnd = false
 
         logger.debug(`reopen audio decoder, taskId: ${task.taskId}`)
         resolve(0)

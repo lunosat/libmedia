@@ -4660,13 +4660,28 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
               this.status = this.lastStatus
               logger.fatal(`select audio stream(${stream.index}) not support`)
             }
+            // before anything changes: the sound goes on while the decoder is downloaded, and stays if that fails
+            let resource: Awaited<ReturnType<typeof this.getResource>>
+            try {
+              resource = await this.getResource('decoder', stream.codecpar.codecId, AVMediaType.AVMEDIA_TYPE_AUDIO)
+            }
+            catch (error) {
+              this.status = this.lastStatus
+              throw error
+            }
             await AVPlayer.AudioDecoderThread.beforeReopenDecoder(this.taskId)
             await AVPlayer.DemuxerThread.changeConnectStream(this.getAudioTaskId(), stream.index, this.selectedAudioStream.index, true, true)
-            await AVPlayer.AudioDecoderThread.reopenDecoder(
+            const ret = await AVPlayer.AudioDecoderThread.reopenDecoder(
               this.taskId,
               serializeAVCodecParameters(stream.codecpar),
-              await this.getResource('decoder', stream.codecpar.codecId, AVMediaType.AVMEDIA_TYPE_AUDIO)
+              resource,
+              undefined,
+              this.selectedAudioStream.index
             )
+            if (ret < 0) {
+              this.status = this.lastStatus
+              logger.fatal(`cannot open audio ${dumpUtils.dumpCodecName(stream.codecpar.codecType, stream.codecpar.codecId)} decoder`)
+            }
             if (this.audioEnded) {
               if (this.audioDecoder2AudioRenderChannel) {
                 await AVPlayer.AudioDecoderThread.resetTask(this.taskId)

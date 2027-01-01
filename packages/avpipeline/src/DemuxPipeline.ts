@@ -190,6 +190,12 @@ type SelfTask = DemuxTaskOptions & {
 
   cacheAVPackets: Map<number, pointer<AVPacketRef>[]>
   pendingAVPackets: Map<number, pointer<AVPacketRef>[]>
+  /**
+   * end of the last audio packet handed to the decoder, in milliseconds (NaN: none since the start or the last
+   * seek). An audio stream that takes over goes on from here. Unlike the stats, which are not shared between
+   * workers without threads, it is always known here.
+   */
+  pulledAudioTime: double
   cacheRequests: Map<number, RpcMessage>
   streamIndexFlush: Map<number, boolean>
 
@@ -371,6 +377,7 @@ export default class DemuxPipeline extends Pipeline {
       cacheRequests: new Map(),
       streamIndexFlush: new Map(),
       pendingAVPackets: new Map(),
+      pulledAudioTime: NaN,
 
       realFormat: AVFormat.UNKNOWN,
 
@@ -701,7 +708,41 @@ export default class DemuxPipeline extends Pipeline {
     }
   }
 
+  private getPacketTime(avpacket: pointer<AVPacketRef>, duration: double): double {
+    const unit = avpacket.timeBase.num / avpacket.timeBase.den * 1000
+    return (static_cast<double>(avpacket.pts) + static_cast<double>(avpacket.duration) * duration) * unit
+  }
+
+  private notePulled(task: SelfTask, avpacket: pointer<AVPacketRef>) {
+    if (avpacket.pts >= 0n
+      && task.formatContext.streams[avpacket.streamIndex]?.codecpar.codecType === AVMediaType.AVMEDIA_TYPE_AUDIO
+    ) {
+      task.pulledAudioTime = this.getPacketTime(avpacket, 1)
+    }
+  }
+
+  /**
+   * Drops the audio packets kept of a stream that is not playing that are before what the playing one has already
+   * given to the decoder.
+   */
+  private trimPendingAudio(task: SelfTask, list: pointer<AVPacketRef>[]) {
+    let count = 0
+    while (count < list.length
+      && list[count].pts >= 0n
+      && this.getPacketTime(list[count], 0.5) < task.pulledAudioTime
+    ) {
+      task.avpacketPool.release(list[count])
+      count++
+    }
+    if (count) {
+      list.splice(0, count)
+    }
+  }
+
   private replyAVPacket(task: SelfTask, ipcPort: IPCPort, request: RpcMessage, avpacket: pointer<AVPacketRef>) {
+    if (avpacket > 0) {
+      this.notePulled(task, avpacket)
+    }
     if (isWorker() && !cheapConfig.USE_THREADS && isPointer(avpacket)) {
       const data = serializeAVPacket(avpacket)
       const transfer = [data.data.buffer]
@@ -734,6 +775,7 @@ export default class DemuxPipeline extends Pipeline {
             if (cacheAVPackets.length > 1) {
               const count = Math.min(cacheAVPackets.length, Math.max(1, (request.params && request.params.max) || 1))
               const avpackets = cacheAVPackets.splice(0, count)
+              this.notePulled(task, avpackets[avpackets.length - 1])
               if (task.stats !== nullptr) {
                 const type = task.formatContext.streams[avpackets[0].streamIndex].codecpar.codecType
                 if (type === AVMediaType.AVMEDIA_TYPE_AUDIO) {
@@ -821,13 +863,19 @@ export default class DemuxPipeline extends Pipeline {
 
       let cache = task.cacheAVPackets.get(oldStreamIndex)
       const ipcPort = task.rightIPCPorts.get(oldStreamIndex)
-      const request = task.cacheRequests.get(oldStreamIndex)
 
       if (!cache) {
         logger.warn(`oldStreamIndex ${oldStreamIndex} not found`)
       }
 
-      await task.loop.stopBeforeNextTick()
+      // The packets of the new stream are already being kept: the change is only of maps, done at once. Stopping the
+      // loop waits for the read under way, which may take seconds on a slow source, with the decoder on hold.
+      const kept = task.pendingAVPackets.has(newStreamIndex)
+      if (!kept) {
+        await task.loop.stopBeforeNextTick()
+      }
+      // (after the wait: the packet read during it may have answered the pull)
+      const request = task.cacheRequests.get(oldStreamIndex)
 
       if (force) {
         if (!task.pendingAVPackets.has(newStreamIndex)) {
@@ -845,6 +893,9 @@ export default class DemuxPipeline extends Pipeline {
         task.pendingAVPackets.set(oldStreamIndex, cache)
         cache = task.pendingAVPackets.get(newStreamIndex)
         task.pendingAVPackets.delete(newStreamIndex)
+        if (task.formatContext.streams[newStreamIndex].codecpar.codecType === AVMediaType.AVMEDIA_TYPE_AUDIO) {
+          this.trimPendingAudio(task, cache)
+        }
       }
       if (task.formatContext.streams[newStreamIndex].codecpar.codecType === AVMediaType.AVMEDIA_TYPE_AUDIO) {
         task.stats.audioPacketQueueLength = cache.length
@@ -862,11 +913,33 @@ export default class DemuxPipeline extends Pipeline {
       task.rightIPCPorts.delete(oldStreamIndex)
 
       if (request) {
-        task.cacheRequests.set(newStreamIndex, request)
         task.cacheRequests.delete(oldStreamIndex)
+        if (cache.length) {
+          // the pull that was waiting takes the first packet kept of the new stream, not the next one to be read
+          const avpacket = cache.shift()
+          const codecType = task.formatContext.streams[newStreamIndex].codecpar.codecType
+          if (codecType === AVMediaType.AVMEDIA_TYPE_AUDIO) {
+            task.stats.audioPacketQueueLength--
+          }
+          else if (codecType === AVMediaType.AVMEDIA_TYPE_VIDEO) {
+            task.stats.videoPacketQueueLength--
+          }
+          this.replyAVPacket(task, ipcPort, request, avpacket)
+        }
+        else if (task.demuxEnded) {
+          ipcPort.reply(request, IOError.END)
+        }
+        else {
+          task.cacheRequests.set(newStreamIndex, request)
+        }
       }
 
-      if (!force || start) {
+      if (kept) {
+        if (task.loop.isStarted()) {
+          task.loop.resetInterval()
+        }
+      }
+      else if (!force || start) {
         task.loop.start()
       }
 
@@ -1072,8 +1145,11 @@ export default class DemuxPipeline extends Pipeline {
         else if (task.pendingAVPackets.has(streamIndex)) {
           const pending = task.pendingAVPackets.get(streamIndex)
           pending.push(avpacket)
-          if (task.stats !== nullptr) {
-            const type = task.formatContext.streams[streamIndex].codecpar.codecType
+          const type = task.formatContext.streams[streamIndex].codecpar.codecType
+          if (type === AVMediaType.AVMEDIA_TYPE_AUDIO && task.pulledAudioTime === task.pulledAudioTime) {
+            this.trimPendingAudio(task, pending)
+          }
+          else if (task.stats !== nullptr) {
             while (pending.length) {
               const head = pending[0]
               const time = avRescaleQ2(head.pts, addressof(head.timeBase), AV_MILLI_TIME_BASE_Q)
@@ -1266,6 +1342,7 @@ export default class DemuxPipeline extends Pipeline {
 
           task.cacheAVPackets.forEach(resetList)
           task.pendingAVPackets.forEach(resetList)
+          task.pulledAudioTime = NaN
 
           if (task.stats !== nullptr) {
             // 判断当前 task 处理的 stream 来重置
