@@ -247,6 +247,10 @@ interface ExternalAudioTask {
   source: string | CustomIOLoader
   ioloader2DemuxerChannel: MessageChannel
   ioIPCPort: IPCPort
+  /**
+   * its reading has been stopped
+   */
+  ioStopped: boolean
   demuxerControlPort: MessagePort
   /**
    * the audio streams of the other file, as listed by getStreams (times on the loaded file's timeline)
@@ -1844,6 +1848,7 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
       source: externalAudio.source,
       ioloader2DemuxerChannel: createMessageChannel(this.options.enableWorker),
       ioIPCPort: null,
+      ioStopped: false,
       demuxerControlPort: this.controller.createDemuxerControlPort(),
       streams: [],
       sourceTimes: new Map(),
@@ -2010,11 +2015,31 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
     }
   }
 
+  /**
+   * Stops reading the file of the external audio, so that a read that never returns does not hold the stop of the player
+   */
+  private async stopExternalAudioIO() {
+    const task = this.externalAudioTask
+    if (!task || task.ioStopped) {
+      return
+    }
+    task.ioStopped = true
+    if (task.ioIPCPort) {
+      await (task.source as CustomIOLoader).stop().catch((error) => {
+        logger.error(`stop external audio custom ioloader error, ${error}`)
+      })
+    }
+    else if (AVPlayer.IOThread && is.string(task.source)) {
+      await AVPlayer.IOThread.stop(task.taskId)
+    }
+  }
+
   private async unloadExternalAudio(seeking: boolean) {
     const task = this.externalAudioTask
     if (!task) {
       return
     }
+    await this.stopExternalAudioIO()
     this.externalAudioTask = null
     if (AVPlayer.DemuxerThread) {
       if (seeking) {
@@ -2026,9 +2051,6 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
       await AVPlayer.IOThread.unregisterTask(task.taskId)
     }
     if (task.ioIPCPort) {
-      await (task.source as CustomIOLoader).stop().catch((error) => {
-        logger.error(`stop external audio custom ioloader error, ${error}`)
-      })
       task.ioIPCPort.destroy()
       task.ioIPCPort = null
     }
@@ -3817,6 +3839,7 @@ export default class AVPlayer extends Emitter implements ControllerObserver {
     else if (AVPlayer.IOThread) {
       await AVPlayer.IOThread.stop(this.taskId)
     }
+    await this.stopExternalAudioIO()
 
     if (this.audioSourceNode) {
       // 正在 seeking 先 stop 防止 audioSourceNode 阻塞
