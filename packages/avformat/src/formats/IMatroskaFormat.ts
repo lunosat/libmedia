@@ -119,6 +119,17 @@ function int642HHColonDDColonSSDotMill(time: int64) {
   return string.format('%s:%02d:%02d.%02d', hours, mins, secs, ms)
 }
 
+// the top level elements read with the header, wherever the seek head tells they are
+const SeekHeadElements: Set<EBMLId> = new Set([
+  EBMLId.SEEK_HEAD,
+  EBMLId.INFO,
+  EBMLId.TRACKS,
+  EBMLId.CUES,
+  EBMLId.CHAPTERS,
+  EBMLId.TAGS,
+  EBMLId.ATTACHMENTS
+])
+
 export default class IMatroskaFormat extends IFormat {
 
   public type: AVFormat = AVFormat.MATROSKA
@@ -689,71 +700,115 @@ export default class IMatroskaFormat extends IFormat {
     let hasTracks = false
     let hasCluster = false
 
-    while (formatContext.ioReader.getPos() < segmentEndPos || !hasTracks || !hasCluster) {
-      const currentElementPos = formatContext.ioReader.getPos()
-      readTopLevelPos.add(currentElementPos)
-      const id = await readEbmlId(formatContext, this.context.header.maxIdLength)
+    let fileSize: int64 = 0n
 
-      if (id === errorType.DATA_INVALID) {
-        await this.syncTopLevelElement(formatContext, 2)
-        continue
+    // Goes to the next element told by the seek head and not read yet, false when there is none left.
+    const followSeekHead = async () => {
+      if (this.context.isLive || !this.context.seekHead?.entry || !(formatContext.ioReader.flags & IOFlags.SEEKABLE)) {
+        return false
       }
-
-      const length = await readVInt64(formatContext.ioReader, this.context.header.maxSizeLength)
-
-      if (length === static_cast<int64>(errorType.DATA_INVALID as int32)) {
-        await this.syncTopLevelElement(formatContext, 2)
-        continue
+      if (!fileSize) {
+        fileSize = await formatContext.ioReader.fileSize()
       }
-
-      if (id === EBMLId.SEEK_HEAD) {
-        this.context.isLive = false
-        this.context.seekHead = await parseEbmlSyntax(formatContext, length, EbmlSyntaxHeadSeek)
-      }
-      else if (id === EBMLId.CUES) {
-        this.context.isLive = false
-        this.context.cues = await parseEbmlSyntax(formatContext, length, EbmlSyntaxCues)
-      }
-      else if (id === EBMLId.CHAPTERS) {
-        this.context.isLive = false
-        this.context.chapters = await parseEbmlSyntax(formatContext, length, EbmlSyntaxChapters)
-      }
-      else if (id === EBMLId.INFO) {
-        this.context.info = await parseEbmlSyntax(formatContext, length, EbmlSyntaxInfo)
-      }
-      else if (id === EBMLId.TAGS) {
-        this.context.tags = await parseEbmlSyntax(formatContext, length, EbmlSyntaxTags)
-      }
-      else if (id === EBMLId.ATTACHMENTS) {
-        this.context.attachments = await parseEbmlSyntax(formatContext, length, EbmlSyntaxAttachments)
-      }
-      else if (id === EBMLId.TRACKS) {
-        hasTracks = true
-        this.context.tracks = await parseEbmlSyntax(formatContext, length, EbmlSyntaxTracks)
-      }
-      else if (id === EBMLId.CLUSTER) {
-        hasCluster = true
-        this.context.firstCluster = currentElementPos
-        if (this.context.isLive || !this.context.seekHead || !(formatContext.ioReader.flags & IOFlags.SEEKABLE)) {
-          break
+      for (const entry of this.context.seekHead.entry) {
+        const pos = entry.pos + this.context.segmentStart
+        if (!SeekHeadElements.has(entry.id)
+          // (a second seek head is followed, it may be the one that tells the cues)
+          || entry.id !== EBMLId.SEEK_HEAD && readTopLevelEbml.has(entry.id)
+          || readTopLevelPos.has(pos)
+          // a cut file: what the seek head tells is not there
+          || fileSize > 0n && pos >= fileSize
+        ) {
+          continue
         }
-        const entry = this.context.seekHead.entry
-        let i = 0
-        for (; i < entry.length; i++) {
-          const pos = entry[i].pos + this.context.segmentStart
-          if (!readTopLevelEbml.has(entry[i].id) && !readTopLevelPos.has(pos)) {
-            await formatContext.ioReader.seek(pos)
+        readTopLevelPos.add(pos)
+        await formatContext.ioReader.seek(pos)
+        return true
+      }
+      return false
+    }
+
+    while (true) {
+      // The end of the segment is not the end of the header: the element followed may be the last one of the file, with
+      // others still to read (Tags after the Cues but told before them, and without the cues every seek reads from the start)
+      if (formatContext.ioReader.getPos() >= segmentEndPos && hasTracks && hasCluster && !(await followSeekHead())) {
+        break
+      }
+      const currentElementPos = formatContext.ioReader.getPos()
+      try {
+        readTopLevelPos.add(currentElementPos)
+        const id = await readEbmlId(formatContext, this.context.header.maxIdLength)
+
+        if (id === errorType.DATA_INVALID) {
+          await this.syncTopLevelElement(formatContext, 2)
+          continue
+        }
+
+        const length = await readVInt64(formatContext.ioReader, this.context.header.maxSizeLength)
+
+        if (length === static_cast<int64>(errorType.DATA_INVALID as int32)) {
+          await this.syncTopLevelElement(formatContext, 2)
+          continue
+        }
+
+        if (id === EBMLId.SEEK_HEAD) {
+          this.context.isLive = false
+          const seekHead = await parseEbmlSyntax(formatContext, length, EbmlSyntaxHeadSeek)
+          // a second seek head (linked from the first one) adds to it
+          if (this.context.seekHead?.entry && seekHead.entry) {
+            seekHead.entry = this.context.seekHead.entry.concat(seekHead.entry)
+          }
+          if (seekHead.entry) {
+            this.context.seekHead = seekHead
+          }
+        }
+        else if (id === EBMLId.CUES) {
+          this.context.isLive = false
+          this.context.cues = await parseEbmlSyntax(formatContext, length, EbmlSyntaxCues)
+        }
+        else if (id === EBMLId.CHAPTERS) {
+          this.context.isLive = false
+          this.context.chapters = await parseEbmlSyntax(formatContext, length, EbmlSyntaxChapters)
+        }
+        else if (id === EBMLId.INFO) {
+          this.context.info = await parseEbmlSyntax(formatContext, length, EbmlSyntaxInfo)
+        }
+        else if (id === EBMLId.TAGS) {
+          this.context.tags = await parseEbmlSyntax(formatContext, length, EbmlSyntaxTags)
+        }
+        else if (id === EBMLId.ATTACHMENTS) {
+          this.context.attachments = await parseEbmlSyntax(formatContext, length, EbmlSyntaxAttachments)
+        }
+        else if (id === EBMLId.TRACKS) {
+          hasTracks = true
+          this.context.tracks = await parseEbmlSyntax(formatContext, length, EbmlSyntaxTracks)
+        }
+        else if (id === EBMLId.CLUSTER) {
+          hasCluster = true
+          // (a cluster met after following the seek head is not the first one)
+          if (this.context.firstCluster < 0n) {
+            this.context.firstCluster = currentElementPos
+          }
+          if (!(await followSeekHead())) {
             break
           }
         }
-        if (i === entry.length) {
+        else {
+          await formatContext.ioReader.skip(static_cast<int32>(length))
+        }
+        readTopLevelEbml.add(id)
+      }
+      catch (error) {
+        // a cut file ends in the middle of an element at its end: it plays without it
+        if (hasTracks && hasCluster && formatContext.ioReader.error === IOError.END) {
+          logger.warn(`matroska element at ${currentElementPos} is cut, ignore it`)
+          if (await followSeekHead()) {
+            continue
+          }
           break
         }
+        throw error
       }
-      else {
-        await formatContext.ioReader.skip(static_cast<int32>(length))
-      }
-      readTopLevelEbml.add(id)
     }
 
     if (this.context.firstCluster > 0) {

@@ -6,6 +6,17 @@ The WebAssembly decoders are FFmpeg builds configured with `--enable-gpl --enabl
 GPL-3.0-or-later; their source (FFmpeg from [zhaohappy/FFmpeg](https://github.com/zhaohappy/FFmpeg), branch
 `libmedia7.0`, plus the patches and scripts in this repository) is attached to every release.
 
+## 1.4.0-sp.13 (2026-12-31)
+
+- **Matroska: seeking in files with Tags after the Cues.** The header reader followed the seek head one element at a
+  time and stopped when the element it followed was the last one of the file. With Tags (or Attachments, Chapters) after
+  the Cues but listed before them, the cues were never read: a seek went to the only cluster known, the first one, and
+  everything up to the target was read and decoded (20 s to resume at 0:41 of a 720p file, over a minute further on).
+  Every element of the seek head is now read, a second seek head adds to the first one, and the first cluster stays the
+  first one when others are met on the way.
+- **Matroska: cut files open.** A seek head entry past the end of the file, or an element cut by it, failed the whole
+  file; it is now skipped and the file plays (without an index, so a seek still reads from the start).
+
 ## 1.4.0-sp.12 (2026-12-27)
 
 ### ASF: Windows Media files (.wmv, .asf, .wma)
