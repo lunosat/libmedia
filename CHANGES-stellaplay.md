@@ -6,6 +6,35 @@ The WebAssembly decoders are FFmpeg builds configured with `--enable-gpl --enabl
 GPL-3.0-or-later; their source (FFmpeg from [zhaohappy/FFmpeg](https://github.com/zhaohappy/FFmpeg), branch
 `libmedia7.0`, plus the patches and scripts in this repository) is attached to every release.
 
+## 1.4.0-sp.15 (2027-01-01)
+
+Fixes of the official repository that matter to files of our catalogue, picked one by one (see the commits for their
+origin), and three of our own found while testing them with real files.
+
+### AVI
+
+- **H.264 in AVI plays.** A file without the configuration in its header (every H.264 AVI we have) failed with "memory
+  access out of bounds". It is marked as Annex B, and the profile and the level come from the first packet with an SPS,
+  so WebCodecs can take it too (official: a stream with SPS counts as an access point).
+- **Seeking with MP3 cut between chunks.** When a chunk ended no frame the packet was filled again without being
+  cleaned, and the video after it kept the time of the sound: the seek waited for a time past the end (73 of 108 seeks
+  in one file).
+- **Files cut short, or without their index, open and play** (from the official ba44a597). `seek()` in them returns
+  `OPERATE_NOT_SUPPORT` and the playback goes on from where it was.
+- **WAVE_FORMAT_EXTENSIBLE** sound (5.1 PCM and AC-3) and **DTS** timing (official).
+
+### Matroska
+
+- **Tracks compressed with zlib** (official, with `fflate`, loaded only when needed: a new chunk, `861.avplayer.js`).
+
+### Player
+
+- **The picture was narrower than it should be with WebCodecs** when the frames have padding (1088 lines for 1080, 258
+  for 240 in the software decoder of Chrome): the layout used the coded size, and now uses the visible one.
+- **`stop()` no longer waits for a read that never returns**, also for the file of the external audio (official, plus
+  the external audio).
+- **A seek before a sound that starts late** no longer waits for it (official).
+
 ## 1.4.0-sp.14 (2027-01-01)
 
 ### Changing the audio track while playing (`selectAudio`, files with several tracks)
