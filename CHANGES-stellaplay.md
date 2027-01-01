@@ -25,7 +25,8 @@ origin), and three of our own found while testing them with real files.
 
 ### Matroska
 
-- **Tracks compressed with zlib** (official, with `fflate`, loaded only when needed: a new chunk, `861.avplayer.js`).
+- **Tracks compressed with zlib** (official, with `fflate`, loaded only when needed: a new chunk, `861.avplayer.js`). A damaged block is
+  skipped; it ended the whole playback.
 
 ### Player
 

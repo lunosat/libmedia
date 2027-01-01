@@ -54,6 +54,7 @@ import {
   avMalloc,
   avFree,
   createAVPacket,
+  destroyAVPacket,
   getAVPacketData,
   addAVPacketData,
   addAVPacketSideData,
@@ -1072,7 +1073,22 @@ export default class IMatroskaFormat extends IFormat {
             break
           case MATROSKATrackEncodingComp.Z_LIB: {
             if (compression.compression.fn) {
-              frameData = compression.compression.fn(frameData)
+              try {
+                frameData = compression.compression.fn(frameData)
+              }
+              catch (error) {
+                // only this block is lost (a subtitle, usually), not the whole playback
+                logger.warn(`skip a block that cannot be decompressed, track: ${track.number}, pts: ${framePts}, ${error}`)
+                if (i !== 0) {
+                  destroyAVPacket(avpacket)
+                  continue
+                }
+                if (frameCount === 1) {
+                  this.resetCurrentBlock()
+                  return errorType.EAGAIN
+                }
+                frameData = new Uint8Array(0)
+              }
               size = frameData.length
             }
             break
@@ -1141,6 +1157,12 @@ export default class IMatroskaFormat extends IFormat {
       }
     }
 
+    this.resetCurrentBlock()
+
+    return 0
+  }
+
+  private resetCurrentBlock() {
     this.context.currentCluster.block = {
       pos: -1n,
       size: -1n
@@ -1148,8 +1170,6 @@ export default class IMatroskaFormat extends IFormat {
     this.context.currentCluster.blockGroup = {
       block: null
     }
-
-    return 0
   }
 
   private addClusterIndex(clusterIndex: ClusterIndex) {
