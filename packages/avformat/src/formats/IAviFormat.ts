@@ -787,7 +787,7 @@ export default class IAviFormat extends IFormat {
     let dataOffset = 0n
     let anyKey = false
 
-    let nbIndexEntries = size / 16
+    let nbIndexEntries = size >>> 4
 
     if (nbIndexEntries <= 0) {
       return errorType.DATA_INVALID
@@ -874,28 +874,24 @@ export default class IAviFormat extends IFormat {
       currentDts[stream.index] = streamContext.currentDts
     })
 
-    if (this.context.moviEnd >= this.context.fileSize) {
-      return
-    }
+    // a file cut short ends before its index, or in the middle of it, whatever size its header tells
+    const end = this.context.ioFileSize > 0n ? this.context.ioFileSize : this.context.fileSize
+    let next = this.context.moviEnd
 
-    await formatContext.ioReader.seek(this.context.moviEnd)
-
-    while (true) {
+    while (next + 8n <= end) {
+      await formatContext.ioReader.seek(next)
       const tag = await formatContext.ioReader.readString(4)
       const size = await formatContext.ioReader.readUint32()
-      let next = formatContext.ioReader.getPos()
-      if (next < 0 || next > INT64_MAX - static_cast<int64>(size + (size & 1))) {
+      next = formatContext.ioReader.getPos()
+      if (tag === 'idx1') {
+        const left = end - next
+        await this.readIdx1(formatContext, left < static_cast<int64>(size) ? static_cast<int32>(left) : size)
         break
       }
       next += static_cast<int64>(size + (size & 1))
-      if (tag === 'idx1') {
-        await this.readIdx1(formatContext, size)
-        break
-      }
-      await formatContext.ioReader.seek(next)
     }
 
-    await formatContext.ioReader.seek(pos)
+    await formatContext.ioReader.seek(pos, false, false)
 
     this.context.indexLoaded = true
     formatContext.streams.forEach((stream) => {
@@ -1311,11 +1307,12 @@ export default class IAviFormat extends IFormat {
       return now
     }
 
-    if (!this.context.indexLoaded) {
-      static_cast<int64>(errorType.OPERATE_NOT_SUPPORT)
-    }
-
     const streamContext = stream.privData as AVIStreamContext
+
+    // a file cut short, or written without its index
+    if (!this.context.indexLoaded || !streamContext.samples?.length) {
+      return static_cast<int64>(errorType.OPERATE_NOT_SUPPORT)
+    }
 
     let pos = NOPTS_VALUE_BIGINT
 
@@ -1359,7 +1356,7 @@ export default class IAviFormat extends IFormat {
             st.timeBase
           ) * this.getSampleSize(stContext)
 
-          let index = array.binarySearch(stContext.samples, (sample) => {
+          let index = array.binarySearch(stContext.samples || [], (sample) => {
             if (sample.dts > timestamp) {
               return -1
             }
