@@ -53,6 +53,7 @@ import {
   avFree,
   addAVPacketData,
   addAVPacketSideData,
+  getAVPacketData,
   unrefAVPacket,
   AVPacketFlags,
   NOPTS_VALUE,
@@ -1155,6 +1156,32 @@ export default class IAviFormat extends IFormat {
     avpacket.flags |= AVPacketFlags.AV_PKT_FLAG_KEY
   }
 
+  /**
+   * H.264/HEVC/VVC without configuration in the header: the profile and the level come from the first packet with an
+   * SPS, as in MPEG-TS. Without them the codec string is not valid and WebCodecs refuses the video.
+   */
+  private readH26xExtradata(stream: AVStream, avpacket: pointer<AVPacket>) {
+    const codecId = stream.codecpar.codecId
+    if (stream.codecpar.extradata
+      || codecId !== AVCodecID.AV_CODEC_ID_H264
+        && codecId !== AVCodecID.AV_CODEC_ID_HEVC
+        && codecId !== AVCodecID.AV_CODEC_ID_VVC
+    ) {
+      return
+    }
+    const parser = codecId === AVCodecID.AV_CODEC_ID_H264
+      ? h264
+      : codecId === AVCodecID.AV_CODEC_ID_HEVC ? hevc : vvc
+    const extradata = parser.generateAnnexbExtradata(getAVPacketData(avpacket))
+    if (extradata) {
+      stream.codecpar.extradata = avMalloc(reinterpret_cast<size>(extradata.length))
+      memcpyFromUint8Array(stream.codecpar.extradata, extradata.length, extradata)
+      stream.codecpar.extradataSize = extradata.length
+      parser.parseAVCodecParameters(stream, extradata)
+      avpacket.flags |= AVPacketFlags.AV_PKT_FLAG_KEY
+    }
+  }
+
   public async readAVPacket(formatContext: AVIFormatContext, avpacket: pointer<AVPacket>): Promise<number> {
     try {
       while (true) {
@@ -1170,6 +1197,9 @@ export default class IAviFormat extends IFormat {
         const stream = formatContext.streams.find((s) => s.index === avpacket.streamIndex)
         const framer = stream && this.framerFor(stream)
         if (!framer) {
+          if (stream) {
+            this.readH26xExtradata(stream, avpacket)
+          }
           return ret
         }
         // the chunk's bytes go to the framer; whole frames come out (maybe none yet, maybe several)
